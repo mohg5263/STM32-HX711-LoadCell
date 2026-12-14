@@ -75,16 +75,62 @@ volatile uint8_t horizontal_valid = 0U;
 volatile uint32_t control_cycle_count = 0U;
 
 /* Three independent joints on the same CAN bus.
- * CubeMonitor: select_motor_id=5,6,9; motor_command='e','d','+','-','x'.
+ * CubeMonitor: motor_command='e' starts all, "x" disables all.
  * Legacy ankle variables motor_position_rad, motor_target_rad remain available. */
 #define MOTOR_COMMAND_PERIOD_MS 20U   /* 50 Hz per active motor */
 #define MOTOR_START_GRACE_MS 700U
 #define MOTOR_FEEDBACK_MAX_AGE_MS 400U
-#define MOTOR_POSITION_STEP_RAD 0.05f
+#define MOTOR_POSITION_STEP_RAD 0.05f /* ankle rotation per +/- key */
 #define MOTOR_P_MIN (-12.5f)
 #define MOTOR_P_MAX 12.5f
-#define HIP_KNEE_MAX_DELTA_RAD 2.0f /* conservative FIRST-TEST travel bound */
-#define ANKLE_MAX_DELTA_RAD 2.0f    /* from position captured on enable */
+#define HIP_KNEE_MAX_DELTA_RAD 4.00f /* motor radians about first enabled positions; SET FOR YOUR HARDWARE */
+#define ANKLE_MAX_DELTA_RAD 2.00f    /* from position captured on enable */
+
+/* THREE-LINK MODEL AND LEVEL-FOOT MODE
+ * Based on measured centers: hip->knee=0.36m, knee->ankle=0.29m,
+ * ankle->end effector=0.15m. Ground plane horizontal in camera view;
+ * +X is LEFT, +Y is UP. Contact plate extends toward +X when level.
+ * The foot plate MUST be physically level and the leg straight DOWN when e is sent.
+ * Absolute encoders alone cannot determine that reference.
+ * Gear conversion 65/12 for AK80-9 motors 5 & 6 comes from old robot code.
+ * AK40-10 ID9 command conversion is currently assumed 1 raw MIT rad per
+ * physical ankle rad: VERIFY with protractor before engaging XY control.
+ */
+#define LINK1_M                0.36f
+#define LINK2_M                0.29f
+#define FOOT_OFFSET_M          0.15f
+#define MOTOR_TO_JOINT         (65.0f/12.0f)
+#define HIP_JOINT_SIGN         (-1.0f)
+#define KNEE_JOINT_SIGN        (+1.0f)
+#define ANKLE_JOINT_SIGN       (-1.0f) /* ID9 + command observed negative rotation */
+#define ANKLE_MOTOR_PER_JOINT  (1.0f)  /* MUST verify physical vs encoder angle */
+#define FOOT_LEVEL_PHI_RAD     (1.57079632679489661923f) /* +X horizontal from downward */
+#define CART_STEP_M            0.005f
+#define CART_X_ABS_MAX_M       0.48f
+#define CART_Y_MIN_M           (-0.66f)
+#define CART_Y_MAX_M           (-0.20f)
+#define HIP_MIN_RAD            (-1.22f)
+#define HIP_MAX_RAD            (+1.22f)
+#define KNEE_MIN_RAD           (-2.18f)
+#define KNEE_MAX_RAD           (0.001f)
+#define MOTOR_SLEW_RAD_STEP    (0.035f) /* motor radians per 20 ms target update */
+/* STARTUP ASSUMPTION, NOT MEASURED HOMING:
+ * hip = 0, knee = 0 are defined by BOTH LINKS pointing straight down.
+ * The plate is assumed already HORIZONTAL at enable time.
+ * The measured motor angles on first feedback are used only as offsets.
+ * If the physical pose is different, DO NOT use Cartesian mode.
+ */
+volatile float reference_hip_deg=0.0f;
+volatile float reference_knee_deg=0.0f;
+volatile float foot_x_m=0.0f,foot_y_m=0.0f;
+volatile float foot_target_x_m=0.0f,foot_target_y_m=0.0f;
+volatile float foot_orientation_deg=0.0f; /* estimated absolute plate pitch from reference */
+volatile uint8_t cartesian_ready=0U;
+static float ref_motor_hip=0.0f,ref_motor_knee=0.0f,ref_motor_ankle=0.0f;
+static float commanded_x=0.0f,commanded_y=0.0f;
+static float goal_motor[3]={0.0f,0.0f,0.0f};
+static uint32_t last_slew_ms=0U;
+static uint8_t arrow_state=0U;
 
 volatile uint8_t select_motor_id=9U; /* CubeMonitor writable */
 volatile uint8_t motor_command=0U;  /* ASCII control mailbox */
@@ -96,9 +142,9 @@ typedef struct {
     float start_pos, target, kp, kd;
 } MotorCtrl_t;
 static MotorCtrl_t ctrls[3]={
-    { .id=5U,.kp=1.0f,.kd=0.2f },
-    { .id=6U,.kp=1.0f,.kd=0.2f },
-    { .id=9U,.kp=1.0f,.kd=0.2f }
+    { .id=5U,.kp=3.0f,.kd=0.5f },
+    { .id=6U,.kp=3.0f,.kd=0.5f },
+    { .id=9U,.kp=3.0f,.kd=0.5f }
 };
 /* Convenience read-only CubeMonitor values, raw motor radians. */
 volatile float hip_position_rad=0.0f, knee_position_rad=0.0f;
@@ -126,57 +172,215 @@ static void Serial_Print(const char *text)
     HAL_UART_Transmit(&huart2, (uint8_t *)text, (uint16_t)strlen(text), 100U);
 }
 
-/* Only the selected motor gets an e/d/step command. 'x' stops all. */
+/* e enables all, x disables all. WASD/arrows move the EE; foot level is automatic. */
 static float PositionLimitDelta(uint8_t id) {
     return id==9U?ANKLE_MAX_DELTA_RAD:HIP_KNEE_MAX_DELTA_RAD;
 }
+static void InvalidateCartesian(void) { cartesian_ready=0U; }
 static void Motor_RequestStop(MotorCtrl_t *c,uint8_t fault) {
     c->active=0U;c->ready=0U;c->stop_pending=1U;
     if(fault)c->lockout=1U;
+    InvalidateCartesian();
 }
 static void Motor_StopAll(uint8_t fault) {
     for(uint8_t i=0;i<3;i++)Motor_RequestStop(&ctrls[i],fault);
+    InvalidateCartesian();
+}
+static uint8_t LegFeedbackFresh(uint32_t now) {
+    for(uint8_t i=0;i<3;i++) {
+        if(!ctrls[i].active||!ctrls[i].ready||ctrls[i].stop_pending||
+           !cube_feedback[i].valid||
+           (uint32_t)(now-cube_feedback[i].last_rx_ms)>MOTOR_FEEDBACK_MAX_AGE_MS)
+            return 0U;
+    }
+    return 1U;
+}
+static float deg2rad(float deg){return deg*0.01745329251994329577f;}
+/* Standard 2-link FK, returning location of ankle pivot (motor 9). */
+static void LegFK(float qhip,float qknee,float *x,float *y){
+    *x=LINK1_M*sinf(qhip)+LINK2_M*sinf(qhip+qknee);
+    *y=-LINK1_M*cosf(qhip)-LINK2_M*cosf(qhip+qknee);
+}
+/* Inverse kinematics: OPPOSITE elbow branch relative to prior firmware.
+ * Negative knee bend is the selected physical configuration. */
+static uint8_t LegIK(float x,float y,float *qhip,float *qknee){
+    float r2=x*x+y*y;
+    float c=(r2-LINK1_M*LINK1_M-LINK2_M*LINK2_M)/(2.0f*LINK1_M*LINK2_M);
+    if(!isfinite(c)||c < -1.0f||c > 1.0f)return 0U;
+    float knee=-acosf(fminf(1.0f,fmaxf(-1.0f,c)));
+    float hip=atan2f(x,-y)-atan2f(LINK2_M*sinf(knee),LINK1_M+LINK2_M*cosf(knee));
+    if(!isfinite(hip)||!isfinite(knee)||hip<HIP_MIN_RAD||hip>HIP_MAX_RAD||
+       knee<KNEE_MIN_RAD||knee>KNEE_MAX_RAD)return 0U;
+    *qhip=hip;*qknee=knee;return 1U;
+}
+static uint8_t CartInWorkspace(float x,float y){
+    return isfinite(x)&&isfinite(y)&&fabsf(x)<=CART_X_ABS_MAX_M&&
+           y>=CART_Y_MIN_M&&y<=CART_Y_MAX_M;
+}
+/* Physical q, joint angles referenced to measured pose. */
+static float MotorFromJoint(uint8_t id,float joint){
+    if(id==5U)return ref_motor_hip+MOTOR_TO_JOINT*HIP_JOINT_SIGN*
+        (joint-deg2rad(reference_hip_deg));
+    return ref_motor_knee+MOTOR_TO_JOINT*KNEE_JOINT_SIGN*
+        (joint-deg2rad(reference_knee_deg));
+}
+static float JointFromMotor(uint8_t id,float motor){
+    if(id==5U)return deg2rad(reference_hip_deg)+HIP_JOINT_SIGN*
+        (motor-ref_motor_hip)/MOTOR_TO_JOINT;
+    return deg2rad(reference_knee_deg)+KNEE_JOINT_SIGN*
+        (motor-ref_motor_knee)/MOTOR_TO_JOINT;
+}
+/* Reference assumes that foot plate was manually leveled at h.
+ * theta9 is a RELATIVE ankle joint angle. Its absolute reference is
+ * theta9ref=phi_des - hipref - kneeref, never simply motor9 position.
+ */
+static float AnkleJointFromMotor(float motor){
+    float qhr=deg2rad(reference_hip_deg);
+    float qkr=deg2rad(reference_knee_deg);
+    return FOOT_LEVEL_PHI_RAD-qhr-qkr+
+        ANKLE_JOINT_SIGN*(motor-ref_motor_ankle)/ANKLE_MOTOR_PER_JOINT;
+}
+static float AnkleMotorFromJoint(float ankle_q){
+    float qhr=deg2rad(reference_hip_deg);
+    float qkr=deg2rad(reference_knee_deg);
+    float q9ref=FOOT_LEVEL_PHI_RAD-qhr-qkr;
+    return ref_motor_ankle+ANKLE_JOINT_SIGN*ANKLE_MOTOR_PER_JOINT*(ankle_q-q9ref);
+}
+static void FootFK(float qh,float qk,float q9,float *x,float *y,float *phi){
+    float ax,ay;
+    LegFK(qh,qk,&ax,&ay);
+    *phi=qh+qk+q9;
+    *x=ax+FOOT_OFFSET_M*sinf(*phi);
+    *y=ay-FOOT_OFFSET_M*cosf(*phi);
+}
+/* Automatic reference after all three motors report a fresh position.
+ * This DOES NOT move the robot or verify that it really is vertical/level.
+ * Treat motor encoders at startup as zero physical hip/knee displacement.
+ */
+static void TryAutomaticReference(void){
+    uint32_t now=HAL_GetTick();
+    if(cartesian_ready || !LegFeedbackFresh(now)) return;
+    for(uint8_t i=0;i<3;i++){
+        if(fabsf(ctrls[i].target-cube_feedback[i].position_rad)>0.10f) return;
+    }
+    ref_motor_hip=cube_feedback[0].position_rad;
+    ref_motor_knee=cube_feedback[1].position_rad;
+    ref_motor_ankle=cube_feedback[2].position_rad;
+    reference_hip_deg=0.0f;reference_knee_deg=0.0f;
+    commanded_x=FOOT_OFFSET_M;
+    commanded_y=-(LINK1_M+LINK2_M);
+    foot_target_x_m=commanded_x;foot_target_y_m=commanded_y;
+    foot_x_m=commanded_x;foot_y_m=commanded_y;
+    foot_orientation_deg=0.0f;
+    for(uint8_t i=0;i<3;i++)goal_motor[i]=ctrls[i].target;
+    last_slew_ms=now;
+    cartesian_ready=1U;
+    Serial_Print("Auto-reference set: ASSUMED straight down (hip=0,knee=0), plate LEVEL. Move W first to bend.\r\n");
+}
+
+/* Apply a common target interpolation factor to all three motors.
+ * Avoid sudden large IK commands near the straight-leg singularity.
+ * Note: motor tracking delays can still cause temporary plate tilt. */
+static void SlewMotorTargets(uint32_t now){
+    if(!cartesian_ready || !LegFeedbackFresh(now)) return;
+    if((uint32_t)(now-last_slew_ms)<MOTOR_COMMAND_PERIOD_MS)return;
+    last_slew_ms=now;
+    float largest=0.0f;
+    for(uint8_t i=0;i<3;i++){
+        float d=fabsf(goal_motor[i]-ctrls[i].target);
+        if(d>largest)largest=d;
+    }
+    if(largest<0.00001f)return;
+    float alpha=(largest<=MOTOR_SLEW_RAD_STEP)?1.0f:(MOTOR_SLEW_RAD_STEP/largest);
+    for(uint8_t i=0;i<3;i++){
+        ctrls[i].target += alpha*(goal_motor[i]-ctrls[i].target);
+    }
+    motor_target_rad=ctrls[2].target;
+}
+
+static void CartesianStep(uint8_t ch){
+    uint32_t now=HAL_GetTick();
+    if(!cartesian_ready||!LegFeedbackFresh(now)){
+        Serial_Print("Not ready: press e and wait for all three motor feedback channels.\r\n");return;
+    }
+    float x=commanded_x,y=commanded_y;
+    if(ch=='a')x+=CART_STEP_M;
+    else if(ch=='d')x-=CART_STEP_M;
+    else if(ch=='w')y+=CART_STEP_M;
+    else if(ch=='s')y-=CART_STEP_M;
+    else return;
+    float qh,qk;
+    /* EE must stay level: x_ankle=x_EE-L3, y_ankle=y_EE. */
+    if(!CartInWorkspace(x,y)||!LegIK(x-FOOT_OFFSET_M,y,&qh,&qk)){
+        Serial_Print("Rejected: unreachable EE target, workspace or joint limit.\r\n");return;
+    }
+    float q9=FOOT_LEVEL_PHI_RAD-qh-qk;
+    float target[3]={MotorFromJoint(5U,qh),MotorFromJoint(6U,qk),AnkleMotorFromJoint(q9)};
+    for(uint8_t i=0;i<3;i++){
+        if(!isfinite(target[i])||target[i]<MOTOR_P_MIN||target[i]>MOTOR_P_MAX||
+           fabsf(target[i]-ctrls[i].start_pos)>PositionLimitDelta(ctrls[i].id)){
+            Serial_Print("Rejected: joint/foot motor travel limit or excessive step.\r\n");return;
+        }
+    }
+    /* Set the coordinated goal; targets slew gradually in the main loop. */
+    for(uint8_t i=0;i<3;i++)goal_motor[i]=target[i];
+    commanded_x=x;commanded_y=y;
+    foot_target_x_m=x;foot_target_y_m=y;
+    snprintf(uart_buffer,sizeof(uart_buffer),
+      "LEVEL EE target: X=%+.3f Y=%+.3f m | motor [5,6,9]=[%.3f %.3f %.3f] rad\r\n",
+      (double)x,(double)y,(double)target[0],(double)target[1],(double)target[2]);
+    Serial_Print(uart_buffer);
 }
 static void Process_MotorCommand(uint8_t ch) {
-    if(ch=='x'||ch=='X') {
+    if(ch=='x'||ch=='X'){
         Motor_StopAll(0U);Serial_Print("Disable requested for ALL motors.\r\n");return;
     }
-    if(ch=='5'||ch=='6'||ch=='9') {
-        select_motor_id=(uint8_t)(ch-'0');
-        snprintf(uart_buffer,sizeof(uart_buffer),"Selected motor ID %u\r\n",(unsigned)select_motor_id);
-        Serial_Print(uart_buffer);return;
+    if(ch=='e'){
+        for(uint8_t i=0;i<3;i++){
+            if(ctrls[i].active||ctrls[i].stop_pending||ctrls[i].lockout){
+                Serial_Print("All-motor enable rejected: active/stopping/fault. Press x; reset after a fault.\r\n");return;
+            }
+        }
+        if(HAL_CAN_GetTxMailboxesFreeLevel(&hcan1)<3U){
+            Serial_Print("CAN TX mailboxes busy; retry e.\r\n");return;
+        }
+        uint32_t now=HAL_GetTick();
+        for(uint8_t i=0;i<3;i++){
+            MotorCtrl_t *c=&ctrls[i];CubeMarsFeedback_t *f=&cube_feedback[i];
+            c->rx_at_enable=f->rx_count;
+            if(!CubeMars_EnableId(&hcan1,c->id)){
+                Motor_StopAll(1U);
+                Serial_Print("FAULT: enable transmission failed; disable all requested.\r\n");return;
+            }
+            c->active=1U;c->ready=0U;c->start_ms=now;c->last_command_ms=now;
+        }
+        InvalidateCartesian();
+        Serial_Print("All 3 enable queued. Acquiring fresh feedback and automatic straight-down reference.\r\n");
+        return;
     }
-    int8_t idx=CubeMars_Index(select_motor_id);
-    if(idx<0){Serial_Print("Select a motor first: 5,6,9.\r\n");return;}
-    MotorCtrl_t *c=&ctrls[idx];CubeMarsFeedback_t *f=&cube_feedback[idx];
-    uint32_t now=HAL_GetTick();
-    if(ch=='e') {
-        if(c->active||c->stop_pending||c->lockout) {
-            Serial_Print("Cannot enable: active/stopping/fault lockout. Reset after a fault.\r\n");return;
-        }
-        c->rx_at_enable=f->rx_count;
-        if(!CubeMars_EnableId(&hcan1,c->id)){
-            Serial_Print("Enable frame could not be queued.\r\n");return;
-        }
-        c->active=1U;c->ready=0U;c->start_ms=now;c->last_command_ms=now;
-        Serial_Print("Enable queued; waiting for fresh feedback before position hold.\r\n");
-    } else if(ch=='d') {
-        Motor_RequestStop(c,0U);Serial_Print("Selected motor disable requested.\r\n");
-    } else if(ch=='+'||ch=='-') {
-        if(!c->active||!c->ready||c->stop_pending||!f->valid||
-           (uint32_t)(now-f->last_rx_ms)>MOTOR_FEEDBACK_MAX_AGE_MS){
-            Serial_Print("Motor not ready/fresh; command rejected.\r\n");return;
-        }
-        float next=c->target+((ch=='+')?MOTOR_POSITION_STEP_RAD:-MOTOR_POSITION_STEP_RAD);
-        if(!isfinite(next)||next<MOTOR_P_MIN||next>MOTOR_P_MAX||
-           fabsf(next-c->start_pos)>PositionLimitDelta(c->id)) {
-            Serial_Print("Target rejected: initial travel limit or MIT range.\r\n");return;
-        }
-        c->target=next;
-        if(c->id==9U)motor_target_rad=next;
-        snprintf(uart_buffer,sizeof(uart_buffer),"ID %u target %.3f motor rad\r\n",
-                 (unsigned)c->id,(double)next);Serial_Print(uart_buffer);
+    if(ch=='w'||ch=='a'||ch=='s'||ch=='d'){
+        CartesianStep(ch);return;
     }
+    /* There is intentionally no h/p manual calibration or individual selection. */
+}
+/* Decode ANSI arrow-key triplets ESC [ A/B/C/D. Partial sequences are safe. */
+static void Process_TerminalByte(uint8_t ch){
+    if(arrow_state==1U){
+        arrow_state=0U;
+        if(ch=='['||ch=='O'){arrow_state=2U;return;}
+        if(ch==27U){arrow_state=1U;return;}
+        Process_MotorCommand(ch);return;
+    }
+    if(arrow_state==2U){
+        arrow_state=0U;
+        if(ch=='A')CartesianStep('w');
+        else if(ch=='B')CartesianStep('s');
+        else if(ch=='C')CartesianStep('d');
+        else if(ch=='D')CartesianStep('a');
+        return;
+    }
+    if(ch==27U){arrow_state=1U;return;}
+    Process_MotorCommand(ch);
 }
 /* USER CODE END 0 */
 
@@ -231,10 +435,12 @@ if (HAL_TIM_Base_Start(&htim2) != HAL_OK) Error_Handler();
   if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK) Error_Handler();
 
   Serial_Print("\r\nDual HX711 + 3 CubeMars motors: HIP 5, KNEE 6, ANKLE 9\r\n");
-  Serial_Print("No motor auto-enabled; no MIT zero command sent.\r\n");
-  Serial_Print("UART: select 5/6/9, e enable, d disable, +/- 0.05 motor rad, x disable ALL.\r\n");
-  Serial_Print("Limits from initial enable: hip/knee 0.30 rad, ankle 0.50 rad.\r\n");
-  Serial_Print("These are motor encoder radians, not verified joint angles. Physical E-stop required.\r\n");
+  Serial_Print("No power-on motor enabling; e enables all, no MIT zero command sent.\r\n");
+  Serial_Print("UART: e enable ALL, x disable ALL. WASD/arrows move EE 5 mm per key.\r\n");
+  Serial_Print("Automatic reference ASSUMES straight-down hip/knee and already LEVEL plate at e.\r\n");
+  Serial_Print("Knee IK branch reversed. FIRST press W to bend before lateral moves.\r\n");
+  Serial_Print("No h/p commands. Do not enable unless the mechanical pose matches this assumption.\r\n");
+  Serial_Print("Foot level is modeled only, no inclinometer. Physical E-stop required.\r\n");
 /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -246,7 +452,7 @@ uint32_t last_print_ms = HAL_GetTick();
 
        /* CubeMonitor command mailbox; one action at a time. */
        uint8_t pending=motor_command;
-       if(pending){motor_command=0U;Process_MotorCommand(pending);}
+       if(pending){motor_command=0U;Process_TerminalByte(pending);}
 
        /* If CAN goes bus-off, stop every enabled motor. */
        if((hcan1.Instance->ESR & CAN_ESR_BOFF)!=0U){
@@ -254,6 +460,9 @@ uint32_t last_print_ms = HAL_GetTick();
            for(uint8_t i=0;i<3;i++) if(ctrls[i].active)any=1U;
            if(any){Motor_StopAll(1U);Serial_Print("FAULT: CAN bus-off; all motor disable requested.\r\n");}
        }
+
+       TryAutomaticReference();
+       SlewMotorTargets(now);
 
        /* Handle all three motors independently. Stagger CAN commands using one
         * transmit attempt per foreground pass; each at most 50 Hz. */
@@ -291,6 +500,9 @@ uint32_t last_print_ms = HAL_GetTick();
            }
        }
 
+       /* Fresh feedback for the three enable frames can arrive during loop. */
+       TryAutomaticReference();
+
        /* Prioritize queued disable frames. They may have to be retried. */
        for(uint8_t i=0;i<3;i++) {
            if(ctrls[i].stop_pending && HAL_CAN_GetTxMailboxesFreeLevel(&hcan1)>0U){
@@ -322,9 +534,22 @@ uint32_t last_print_ms = HAL_GetTick();
                (unsigned)select_motor_id,(double)ctrls[0].target,
                (double)ctrls[1].target,(double)ctrls[2].target);
            Serial_Print(uart_buffer);
+           if(cartesian_ready && LegFeedbackFresh(now)){
+               float qh=JointFromMotor(5U,cube_feedback[0].position_rad);
+               float qk=JointFromMotor(6U,cube_feedback[1].position_rad);
+               float q9=AnkleJointFromMotor(cube_feedback[2].position_rad);
+               float x,y,phi;FootFK(qh,qk,q9,&x,&y,&phi);
+               foot_x_m=x;foot_y_m=y;
+               foot_orientation_deg=(phi-FOOT_LEVEL_PHI_RAD)*57.2957795f;
+               snprintf(uart_buffer,sizeof(uart_buffer),
+                 "EE X/Y %+0.3f %+0.3f m | goal %+0.3f %+0.3f | model pitch error %+.1f deg\r\n",
+                 (double)x,(double)y,(double)foot_target_x_m,(double)foot_target_y_m,
+                 (double)foot_orientation_deg);
+               Serial_Print(uart_buffer);
+           }
        }
        uint8_t ch;
-       if(HAL_UART_Receive(&huart2,&ch,1U,1U)==HAL_OK)Process_MotorCommand(ch);
+       if(HAL_UART_Receive(&huart2,&ch,1U,1U)==HAL_OK)Process_TerminalByte(ch);
   /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
