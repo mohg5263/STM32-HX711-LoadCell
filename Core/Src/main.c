@@ -74,28 +74,37 @@ volatile uint8_t axial_valid = 0U;
 volatile uint8_t horizontal_valid = 0U;
 volatile uint32_t control_cycle_count = 0U;
 
-/* Motor configuration. The public motor position/setpoint globals are in
- * cubemars.c and declared extern in cubemars.h for use by other files. */
-/* Kp and Kd are writable globals defined in cubemars.c. */
-#define MOTOR_COMMAND_PERIOD_MS   20U     /* 50 Hz CAN commands */
-#define MOTOR_START_GRACE_MS      700U
+/* Three independent joints on the same CAN bus.
+ * CubeMonitor: select_motor_id=5,6,9; motor_command='e','d','+','-','x'.
+ * Legacy ankle variables motor_position_rad, motor_target_rad remain available. */
+#define MOTOR_COMMAND_PERIOD_MS 20U   /* 50 Hz per active motor */
+#define MOTOR_START_GRACE_MS 700U
 #define MOTOR_FEEDBACK_MAX_AGE_MS 400U
-#define MOTOR_POSITION_STEP_RAD   0.1f   /* each + or - keypress */
-#define MOTOR_POSITION_MIN_RAD   (-12.5f) /* MIT protocol range */
-#define MOTOR_POSITION_MAX_RAD    12.5f
+#define MOTOR_POSITION_STEP_RAD 0.05f
+#define MOTOR_P_MIN (-12.5f)
+#define MOTOR_P_MAX 12.5f
+#define HIP_KNEE_MAX_DELTA_RAD 2.0f /* conservative FIRST-TEST travel bound */
+#define ANKLE_MAX_DELTA_RAD 2.0f    /* from position captured on enable */
 
-/* CubeMonitor can READ this status; use motor_command to control it. */
-volatile uint8_t motor_active = 0U;
-/* Write 'e' or 'd' (ASCII 101 or 100) then firmware clears to 0. */
-volatile uint8_t motor_command = 0U;
-static uint8_t motor_target_ready = 0U;
-static uint8_t motor_stop_pending = 0U;
-static uint8_t motor_fault_lockout = 0U;
-static uint32_t motor_start_ms = 0U;
-static uint32_t motor_last_command_ms = 0U;
-static uint32_t motor_rx_count_on_enable = 0U;
+volatile uint8_t select_motor_id=9U; /* CubeMonitor writable */
+volatile uint8_t motor_command=0U;  /* ASCII control mailbox */
+volatile uint8_t motor_active=0U;   /* legacy ankle read-only */
 
-static char uart_buffer[180];
+typedef struct {
+    uint8_t id, active, ready, stop_pending, lockout;
+    uint32_t start_ms, last_command_ms, rx_at_enable;
+    float start_pos, target, kp, kd;
+} MotorCtrl_t;
+static MotorCtrl_t ctrls[3]={
+    { .id=5U,.kp=1.0f,.kd=0.2f },
+    { .id=6U,.kp=1.0f,.kd=0.2f },
+    { .id=9U,.kp=1.0f,.kd=0.2f }
+};
+/* Convenience read-only CubeMonitor values, raw motor radians. */
+volatile float hip_position_rad=0.0f, knee_position_rad=0.0f;
+volatile float hip_target_rad=0.0f, knee_target_rad=0.0f;
+volatile uint8_t hip_active=0U,knee_active=0U;
+static char uart_buffer[260];
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -117,87 +126,56 @@ static void Serial_Print(const char *text)
     HAL_UART_Transmit(&huart2, (uint8_t *)text, (uint16_t)strlen(text), 100U);
 }
 
-/* Stop sending active control commands first; request motor disable in loop. */
-static void Motor_RequestStop(uint8_t fault)
-{
-    motor_active = 0U;
-    motor_target_ready = 0U;
-    motor_stop_pending = 1U;
-    if (fault) motor_fault_lockout = 1U;
+/* Only the selected motor gets an e/d/step command. 'x' stops all. */
+static float PositionLimitDelta(uint8_t id) {
+    return id==9U?ANKLE_MAX_DELTA_RAD:HIP_KNEE_MAX_DELTA_RAD;
 }
-
-/* Each character is a complete command: no Enter and no line parser. */
-static void Process_MotorCommand(uint8_t ch)
-{
-    if (ch == 'e')
-    {
-    	if (motor_active)
-    	{
-    	    Serial_Print("Motor is already enabled.\r\n");
-    	    return;
-    	}
-
-    	if (motor_stop_pending)
-    	{
-    	    Serial_Print("Motor is currently stopping.\r\n");
-    	    return;
-    	}
-
-    	if (motor_fault_lockout)
-    	{
-    	    Serial_Print("Motor is locked out due to a fault.\r\n");
-    	    return;
-    	}
-
-
-
-
-
-        motor_rx_count_on_enable = motor_rx_count;
-        if (!CubeMars_Enable(&hcan1))
-        {
-            Serial_Print("MIT enable could not be queued.\r\n");
-            return;
-        }
-        motor_active = 1U;
-        motor_target_ready = 0U;
-        motor_start_ms = HAL_GetTick();  /* feedback startup grace only */
-        motor_last_command_ms = motor_start_ms;
-        Serial_Print("MIT enable queued; waiting for fresh position.\r\n");
+static void Motor_RequestStop(MotorCtrl_t *c,uint8_t fault) {
+    c->active=0U;c->ready=0U;c->stop_pending=1U;
+    if(fault)c->lockout=1U;
+}
+static void Motor_StopAll(uint8_t fault) {
+    for(uint8_t i=0;i<3;i++)Motor_RequestStop(&ctrls[i],fault);
+}
+static void Process_MotorCommand(uint8_t ch) {
+    if(ch=='x'||ch=='X') {
+        Motor_StopAll(0U);Serial_Print("Disable requested for ALL motors.\r\n");return;
     }
-    else if (ch == 'd')
-    {
-        Motor_RequestStop(0U);
-        Serial_Print("Motor disable requested.\r\n");
+    if(ch=='5'||ch=='6'||ch=='9') {
+        select_motor_id=(uint8_t)(ch-'0');
+        snprintf(uart_buffer,sizeof(uart_buffer),"Selected motor ID %u\r\n",(unsigned)select_motor_id);
+        Serial_Print(uart_buffer);return;
     }
-    else if (ch == '+' || ch == '-')
-    {
-        if (!motor_active || !motor_target_ready || motor_stop_pending)
-        {
-            Serial_Print("Motor not ready; press e and wait for feedback.\r\n");
-            return;
+    int8_t idx=CubeMars_Index(select_motor_id);
+    if(idx<0){Serial_Print("Select a motor first: 5,6,9.\r\n");return;}
+    MotorCtrl_t *c=&ctrls[idx];CubeMarsFeedback_t *f=&cube_feedback[idx];
+    uint32_t now=HAL_GetTick();
+    if(ch=='e') {
+        if(c->active||c->stop_pending||c->lockout) {
+            Serial_Print("Cannot enable: active/stopping/fault lockout. Reset after a fault.\r\n");return;
         }
-        if (!motor_position_valid ||
-            (uint32_t)(HAL_GetTick() - motor_last_rx_ms) > MOTOR_FEEDBACK_MAX_AGE_MS)
-        {
-            Serial_Print("Position change rejected: feedback stale.\r\n");
-            return;
+        c->rx_at_enable=f->rx_count;
+        if(!CubeMars_EnableId(&hcan1,c->id)){
+            Serial_Print("Enable frame could not be queued.\r\n");return;
         }
-
-        float next = motor_target_rad +
-            ((ch == '+') ? MOTOR_POSITION_STEP_RAD : -MOTOR_POSITION_STEP_RAD);
-
-        /* Encoding supports only [-12.5, 12.5] rad. This is NOT a
-         * relative-displacement or mechanical-travel limit. */
-        if (!isfinite(next) || next < MOTOR_POSITION_MIN_RAD || next > MOTOR_POSITION_MAX_RAD)
-        {
-            Serial_Print("Position exceeds MIT encoding range (+/-12.5 rad).\r\n");
-            return;
+        c->active=1U;c->ready=0U;c->start_ms=now;c->last_command_ms=now;
+        Serial_Print("Enable queued; waiting for fresh feedback before position hold.\r\n");
+    } else if(ch=='d') {
+        Motor_RequestStop(c,0U);Serial_Print("Selected motor disable requested.\r\n");
+    } else if(ch=='+'||ch=='-') {
+        if(!c->active||!c->ready||c->stop_pending||!f->valid||
+           (uint32_t)(now-f->last_rx_ms)>MOTOR_FEEDBACK_MAX_AGE_MS){
+            Serial_Print("Motor not ready/fresh; command rejected.\r\n");return;
         }
-        motor_target_rad = next;
-        snprintf(uart_buffer, sizeof(uart_buffer),
-                 "Target updated: %.3f rad\r\n", (double)motor_target_rad);
-        Serial_Print(uart_buffer);
+        float next=c->target+((ch=='+')?MOTOR_POSITION_STEP_RAD:-MOTOR_POSITION_STEP_RAD);
+        if(!isfinite(next)||next<MOTOR_P_MIN||next>MOTOR_P_MAX||
+           fabsf(next-c->start_pos)>PositionLimitDelta(c->id)) {
+            Serial_Print("Target rejected: initial travel limit or MIT range.\r\n");return;
+        }
+        c->target=next;
+        if(c->id==9U)motor_target_rad=next;
+        snprintf(uart_buffer,sizeof(uart_buffer),"ID %u target %.3f motor rad\r\n",
+                 (unsigned)c->id,(double)next);Serial_Print(uart_buffer);
     }
 }
 /* USER CODE END 0 */
@@ -252,12 +230,11 @@ if (HAL_TIM_Base_Start(&htim2) != HAL_OK) Error_Handler();
       Error_Handler();
   if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK) Error_Handler();
 
-  Serial_Print("\r\nDual HX711 + CubeMars ID 9 (MIT position control)\r\n");
-  Serial_Print("Globals: motor_position_rad / motor_target_rad, in radians.\r\n");
-  Serial_Print("Kp=1.0, Kd=0.2; CAN=1 Mbps, command=50 Hz, TIM6=3 ms.\r\n");
-  Serial_Print("Commands: e=enable/hold, +=target +0.1 rad, -=target -0.1 rad, d=disable.\r\n");
-  Serial_Print("No trial timeout and no relative displacement limit. MIT range +/-12.5 rad.\r\n");
-  Serial_Print("Motor NOT enabled automatically. Have a PHYSICAL power cutoff.\r\n");
+  Serial_Print("\r\nDual HX711 + 3 CubeMars motors: HIP 5, KNEE 6, ANKLE 9\r\n");
+  Serial_Print("No motor auto-enabled; no MIT zero command sent.\r\n");
+  Serial_Print("UART: select 5/6/9, e enable, d disable, +/- 0.05 motor rad, x disable ALL.\r\n");
+  Serial_Print("Limits from initial enable: hip/knee 0.30 rad, ankle 0.50 rad.\r\n");
+  Serial_Print("These are motor encoder radians, not verified joint angles. Physical E-stop required.\r\n");
 /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -267,93 +244,87 @@ uint32_t last_print_ms = HAL_GetTick();
   {
        uint32_t now = HAL_GetTick();
 
-       /* Single-slot command mailbox for CubeMonitor: write ASCII 'e' or 'd'.
-        * Clear before processing so the same command does not repeat.
-        * If updated faster than the main loop executes, intermediate writes
-        * can be overwritten; this is intended for manual commands only. */
-       uint8_t pending_command = motor_command;
-       if (pending_command != 0U)
-       {
-           motor_command = 0U;
-           if (pending_command == 'e' || pending_command == 'd')
-               Process_MotorCommand(pending_command);
+       /* CubeMonitor command mailbox; one action at a time. */
+       uint8_t pending=motor_command;
+       if(pending){motor_command=0U;Process_MotorCommand(pending);}
+
+       /* If CAN goes bus-off, stop every enabled motor. */
+       if((hcan1.Instance->ESR & CAN_ESR_BOFF)!=0U){
+           uint8_t any=0U;
+           for(uint8_t i=0;i<3;i++) if(ctrls[i].active)any=1U;
+           if(any){Motor_StopAll(1U);Serial_Print("FAULT: CAN bus-off; all motor disable requested.\r\n");}
        }
 
-       if (motor_active)
-      {
-          /* Acquire initial target from a NEW response after enable. */
-          if (!motor_target_ready && motor_rx_count != motor_rx_count_on_enable &&
-              motor_position_valid && (uint32_t)(now - motor_last_rx_ms) <= MOTOR_FEEDBACK_MAX_AGE_MS)
-          {
-              motor_target_rad = motor_position_rad;
-              motor_target_ready = 1U;
-              Serial_Print("Position received; holding initial position.\r\n");
-          }
+       /* Handle all three motors independently. Stagger CAN commands using one
+        * transmit attempt per foreground pass; each at most 50 Hz. */
+       for(uint8_t i=0;i<3;i++) {
+           MotorCtrl_t *c=&ctrls[i];CubeMarsFeedback_t *f=&cube_feedback[i];
+           if(!c->active)continue;
+           if(!c->ready && f->rx_count!=c->rx_at_enable && f->valid &&
+              (uint32_t)(now-f->last_rx_ms)<=MOTOR_FEEDBACK_MAX_AGE_MS) {
+               c->target=f->position_rad;c->start_pos=f->position_rad;c->ready=1U;
+               if(c->id==9U)motor_target_rad=c->target;
+               snprintf(uart_buffer,sizeof(uart_buffer),"ID %u fresh position acquired; holding %.3f rad.\r\n",
+                        (unsigned)c->id,(double)c->target);Serial_Print(uart_buffer);
+           }
+           if((uint32_t)(now-c->start_ms)>=MOTOR_START_GRACE_MS &&
+              (!c->ready || (uint32_t)(now-f->last_rx_ms)>MOTOR_FEEDBACK_MAX_AGE_MS)) {
+               Motor_StopAll(1U);
+               snprintf(uart_buffer,sizeof(uart_buffer),"FAULT: stale/no feedback ID %u; stopping ALL.\r\n",(unsigned)c->id);
+               Serial_Print(uart_buffer);break;
+           }
+           /* Keep legacy ankle gains writable in CubeMonitor. */
+           if(c->id==9U){c->kp=motor_kp;c->kd=motor_kd;}
+           if(c->ready && (!isfinite(c->target)||!isfinite(c->kp)||!isfinite(c->kd)||
+               c->target<MOTOR_P_MIN||c->target>MOTOR_P_MAX||
+               c->kp<0.0f||c->kp>500.0f||c->kd<0.0f||c->kd>5.0f||
+               fabsf(c->target-c->start_pos)>PositionLimitDelta(c->id))) {
+               Motor_StopAll(1U);Serial_Print("FAULT: target or gain limit; stopping ALL.\r\n");break;
+           }
+           if((uint32_t)(now-c->last_command_ms)>=MOTOR_COMMAND_PERIOD_MS &&
+              HAL_CAN_GetTxMailboxesFreeLevel(&hcan1)>0U){
+               uint8_t ok=c->ready?
+                   CubeMars_SendPositionId(&hcan1,c->id,c->target,c->kp,c->kd):
+                   CubeMars_SendPassiveId(&hcan1,c->id);
+               if(!ok){Motor_StopAll(1U);Serial_Print("FAULT: CAN TX error; stopping ALL.\r\n");break;}
+               c->last_command_ms=now;
+           }
+       }
 
-           if ((hcan1.Instance->ESR & CAN_ESR_BOFF) != 0U ||
-                   ((uint32_t)(now - motor_start_ms) >= MOTOR_START_GRACE_MS &&
-                    (!motor_target_ready ||
-                     (uint32_t)(now - motor_last_rx_ms) > MOTOR_FEEDBACK_MAX_AGE_MS)))
-          {
-              Motor_RequestStop(1U);
-              Serial_Print("FAULT: CAN bus-off or missing feedback. Requesting disable.\r\n");
-          }
-           else if (motor_target_ready &&
-                    (!isfinite(motor_target_rad) ||
-                     motor_target_rad < MOTOR_POSITION_MIN_RAD ||
-                     motor_target_rad > MOTOR_POSITION_MAX_RAD ||
-                     !isfinite(motor_kp) || motor_kp < 0.0f || motor_kp > 500.0f ||
-                     !isfinite(motor_kd) || motor_kd < 0.0f || motor_kd > 5.0f))
-          {
-               Motor_RequestStop(1U);
-               Serial_Print("FAULT: invalid target or gains; requesting disable.\r\n");
-          }
-          else if ((uint32_t)(now - motor_last_command_ms) >= MOTOR_COMMAND_PERIOD_MS)
-          {
-               motor_last_command_ms = now;
-               uint8_t ok = motor_target_ready ?
-                   CubeMars_SendPosition(&hcan1, motor_target_rad, motor_kp, motor_kd) :
-                   CubeMars_SendPassive(&hcan1);
-              if (!ok)
-              {
-                  Motor_RequestStop(1U);
-                  Serial_Print("FAULT: CAN transmission not queued. Requesting disable.\r\n");
-              }
-          }
-      }
+       /* Prioritize queued disable frames. They may have to be retried. */
+       for(uint8_t i=0;i<3;i++) {
+           if(ctrls[i].stop_pending && HAL_CAN_GetTxMailboxesFreeLevel(&hcan1)>0U){
+               if(CubeMars_DisableId(&hcan1,ctrls[i].id))ctrls[i].stop_pending=0U;
+           }
+       }
+       motor_active=ctrls[2].active;
+       hip_active=ctrls[0].active;knee_active=ctrls[1].active;
+       hip_position_rad=cube_feedback[0].position_rad;
+       knee_position_rad=cube_feedback[1].position_rad;
+       hip_target_rad=ctrls[0].target;knee_target_rad=ctrls[1].target;
 
-      /* Never block in a motor-disable retry: CAN may be disconnected. */
-      if (motor_stop_pending && HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) > 0U)
-      {
-          if (CubeMars_Disable(&hcan1))
-          {
-              motor_stop_pending = 0U;
-              Serial_Print("Motor disable queued (delivery not guaranteed).\r\n");
-          }
-      }
-
-      /* Show current force and measured/commanded position twice per second. */
-      if ((uint32_t)(now - last_print_ms) >= 500U)
-      {
-          last_print_ms = now;
-          const char *a = !axial_valid ? "NO DATA" :
-              (now - axial_timestamp_ms > 250U ? "STALE" : "OK");
-          const char *h = !horizontal_valid ? "NO DATA" :
-              (now - horizontal_timestamp_ms > 250U ? "STALE" : "OK");
-          const char *m = !motor_position_valid ? "NO DATA" :
-              (now - motor_last_rx_ms > MOTOR_FEEDBACK_MAX_AGE_MS ? "STALE" : "OK");
-          snprintf(uart_buffer, sizeof(uart_buffer),
-                   "Axial %.3f lb [%s] | Horizontal %.3f lb [%s] | "
-                   "Motor %.3f rad [%s] | Target %.3f rad\r\n",
-                   (double)weight1_lb, a, (double)weight2_lb, h,
-                   (double)motor_position_rad, m, (double)motor_target_rad);
-          Serial_Print(uart_buffer);
-      }
-
-      /* 1 ms receive timeout; each keypress is handled immediately. */
-      uint8_t ch;
-      if (HAL_UART_Receive(&huart2, &ch, 1U, 1U) == HAL_OK)
-    	  Process_MotorCommand(ch);
+       if((uint32_t)(now-last_print_ms)>=500U) {
+           last_print_ms=now;
+           const char *a=!axial_valid?"NO DATA":((uint32_t)(now-axial_timestamp_ms)>250U?"STALE":"OK");
+           const char *h=!horizontal_valid?"NO DATA":((uint32_t)(now-horizontal_timestamp_ms)>250U?"STALE":"OK");
+           snprintf(uart_buffer,sizeof(uart_buffer),
+               "Ax %.2f [%s] Hz %.2f [%s] | ID5 %.3f %c | ID6 %.3f %c | ID9 %.3f %c\r\n",
+               (double)weight1_lb,a,(double)weight2_lb,h,
+               (double)cube_feedback[0].position_rad,ctrls[0].active?'E':'-',
+               (double)cube_feedback[1].position_rad,ctrls[1].active?'E':'-',
+               (double)cube_feedback[2].position_rad,ctrls[2].active?'E':'-');
+           Serial_Print(uart_buffer);
+           snprintf(uart_buffer,sizeof(uart_buffer),
+               "RX count [5,6,9]=[%lu,%lu,%lu] | selected=%u | target [5,6,9]=[%.3f,%.3f,%.3f]\r\n",
+               (unsigned long)cube_feedback[0].rx_count,
+               (unsigned long)cube_feedback[1].rx_count,
+               (unsigned long)cube_feedback[2].rx_count,
+               (unsigned)select_motor_id,(double)ctrls[0].target,
+               (double)ctrls[1].target,(double)ctrls[2].target);
+           Serial_Print(uart_buffer);
+       }
+       uint8_t ch;
+       if(HAL_UART_Receive(&huart2,&ch,1U,1U)==HAL_OK)Process_MotorCommand(ch);
   /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
