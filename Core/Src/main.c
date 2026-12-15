@@ -150,9 +150,9 @@ static MotorCtrl_t ctrls[3]={
 /* CubeMonitor WRITABLE gains. MIT limits: Kp [0,500], Kd [0,5].
  * Invalid writes trigger the existing all-motor fault lockout.
  * Do not change gains abruptly while the leg is loaded. */
-volatile float Kp_Hip=3.0f, Kd_Hip=0.5f;
-volatile float Kp_Knee=3.0f, Kd_Knee=0.5f;
-volatile float Kp_Ankle=3.0f, Kd_Ankle=0.5f;
+volatile float Kp_Hip=5.0f, Kd_Hip=0.5f;
+volatile float Kp_Knee=5.0f, Kd_Knee=0.5f;
+volatile float Kp_Ankle=5.0f, Kd_Ankle=0.5f;
 
 /* CubeMonitor READ-ONLY telemetry. All motor angles below are RAW MIT
  * reported motor radians (NOT physical joint radians).
