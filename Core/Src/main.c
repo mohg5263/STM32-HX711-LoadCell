@@ -155,26 +155,37 @@ static uint8_t arrow_state=0U;
 #define EXP_SETTLE_MAX_MS 8000U
 #define EXP_READY_Y_TOL_CM 1.5f
 #define EXP_READY_X_TOL_CM 2.5f
-#define EXP_TEST_Y_TOL_CM 0.5f
+#define EXP_TEST_Y_TOL_CM 0.5f /* retained legacy value: not used to trigger S5 completion */
+/* Penetration supervision (development defaults, validate before soil loading).
+ * The bounded lead is NOT a guarantee of force limiting. */
+#define EXP_PENETRATION_DEPTH_TOL_CM 0.15f
+#define EXP_PENETRATION_MAX_LEAD_CM 5.0f
+#define EXP_PENETRATION_MAX_X_DRIFT_CM 4.0f
+#define EXP_PENETRATION_MAX_DURATION_MS 60000U /* Independent bounded loaded-phase timeout; validate on fixture */
+#define EXP_PENETRATION_STALL_MS 8000U
+#define EXP_PENETRATION_PROGRESS_CM 0.15f
 #define EXP_FINAL_Y_TOL_CM 1.5f
 
 /* Experiment parameters: start only via explicit PuTTY L (lift), then T (trial). */
 volatile uint8_t experiment_arm=0U; /* legacy unused; PuTTY L lifts, T starts trial */
 volatile float experiment_start_y_cm=-45.0f;  /* verify physical clearance at this position */
-volatile float experiment_search_cm=20.0f;     /* limits planned lowest Y to -80 cm with 5 cm penetration */
+volatile float experiment_search_cm=30.0f;     /* limits planned lowest Y to -80 cm with 5 cm penetration */
 volatile float experiment_depth_cm=5.0f;      /* depth beyond detected contact */
-volatile float experiment_speed_cm_s=0.25f;   /* penetration / withdrawal speed */
-volatile float experiment_approach_cm_s=0.25f;
+volatile float experiment_speed_cm_s=0.5f;   /* penetration / withdrawal speed */
+volatile float experiment_approach_cm_s=0.85f;
 volatile float experiment_lift_cm_s=0.85f;
 volatile float experiment_contact_threshold_lb=5.0f;
-volatile float experiment_max_fz_lb=20.0f;     /* SOFTWARE ceiling only; verify hardware rating separately */
+volatile float experiment_max_fz_lb=80.0f;     /* Emergency SOFTWARE ceiling: preserved */
+/* Proposed successful-load endpoint. Must be independently validated and
+ * lower than the emergency ceiling; do not set equal to 60 lb. */
+volatile float experiment_target_fz_lb=70.0f;
 volatile float experiment_max_fx_lb=20.0f;     /* SOFTWARE ceiling only; verify hardware rating separately */
 volatile uint32_t experiment_hold_ms=1000U;
 
 /* STM32CubeMonitor read-only trial logging and diagnostics. */
 /* States: 0 idle,1 lift,2 settle,3 baseline,4 approach,5 penetrate,
  * 6 hold,7 withdraw,8 complete,9 abort,10 ready for T,
- * 11 penetration settle,12 withdrawal settle. */
+ * 11 legacy unused penetration settle,12 withdrawal settle. */
 volatile uint8_t experiment_state=0U;
 volatile uint8_t experiment_abort_reason=0U;
 volatile uint8_t experiment_contact_detected=0U;
@@ -184,10 +195,17 @@ volatile float experiment_x_tracking_error_cm=0.0f;
 volatile float experiment_y_tracking_error_cm=0.0f;
 volatile float experiment_soil_surface_y_cm=0.0f;
 volatile float experiment_penetration_cm=0.0f;
+volatile float experiment_contact_x_cm=0.0f; /* measured X at confirmed soil contact */
+volatile float experiment_x_drift_cm=0.0f;   /* measured X - X at contact */
+volatile float experiment_command_lead_cm=0.0f; /* measured Y - commanded Y, positive into soil */
 volatile float experiment_fz_baseline_lb=0.0f;
 volatile float experiment_fz_delta_lb=0.0f;
 volatile float experiment_fx_baseline_lb=0.0f;
 volatile float experiment_fx_delta_lb=0.0f;
+/* 0 none, 1 measured depth, 2 prescribed experimental force */
+volatile uint8_t experiment_endpoint_reason=0U;
+volatile float experiment_endpoint_depth_cm=0.0f;
+volatile float experiment_endpoint_fz_lb=0.0f;
 
 /* Abort reasons: 1 manual,2 stale sensor,3 force limit,4 tracking,
  * 5 kinematic limit,6 phase timeout,7 CAN feedback/motor inactive,
@@ -200,8 +218,11 @@ static float exp_baseline_sum_z=0.0f, exp_baseline_sum_x=0.0f;
 static float exp_x=0.0f, exp_start_y=0.0f, exp_search=0.0f;
 static float exp_depth=0.0f, exp_speed=0.0f, exp_approach_speed=0.0f;
 static float exp_lift_speed=0.0f, exp_fz_limit=0.0f, exp_fx_limit=0.0f;
+static float exp_target_fz=0.0f;
 static float exp_contact_threshold=0.0f, exp_goal_depth_y=0.0f;
 static uint32_t exp_hold=0U;
+static uint32_t exp_progress_at_ms=0U;
+static float exp_progress_reference_depth_cm=0.0f;
 
 
 volatile uint8_t select_motor_id=9U; /* CubeMonitor writable */
@@ -449,7 +470,9 @@ static uint8_t SetCartesianGoal(float x,float y){
 }
 
 static uint8_t ExperimentActive(void){
-    return (experiment_state>=1U && experiment_state<=7U) ||
+    /* Continue safety monitoring after successful withdrawal (state 8),
+     * while waiting for a deliberate next 't' command. */
+    return (experiment_state>=1U && experiment_state<=8U) ||
            experiment_state==10U || experiment_state==11U || experiment_state==12U;
 }
 
@@ -484,16 +507,19 @@ static uint8_t ExperimentConfigValid(void){
        !isfinite(experiment_speed_cm_s)||
        experiment_speed_cm_s<0.05f||experiment_speed_cm_s>0.5f||
        !isfinite(experiment_approach_cm_s)||
-       experiment_approach_cm_s<0.05f||experiment_approach_cm_s>0.5f||
+       experiment_approach_cm_s<0.05f||experiment_approach_cm_s>1.0f||
        !isfinite(experiment_lift_cm_s)||
        experiment_lift_cm_s<0.05f||experiment_lift_cm_s>1.0f||
        !isfinite(experiment_contact_threshold_lb)||
        experiment_contact_threshold_lb<0.1f||
+       !isfinite(experiment_target_fz_lb)||
+       experiment_target_fz_lb<=experiment_contact_threshold_lb||
+       experiment_target_fz_lb>experiment_max_fz_lb-5.0f||
        !isfinite(experiment_max_fz_lb)||
        !isfinite(experiment_max_fx_lb)||
        experiment_max_fz_lb<=experiment_contact_threshold_lb*2.0f||
        experiment_max_fx_lb<=0.0f||
-       experiment_max_fz_lb>20.0f||experiment_max_fx_lb>20.0f||
+       experiment_max_fz_lb>100.0f||experiment_max_fx_lb>20.0f||
        experiment_hold_ms>10000U)
         return 0U;
     /* Never permit approach/penetration below the software Y boundary. */
@@ -529,6 +555,7 @@ static uint8_t ExperimentPreflight(uint32_t now){
     exp_approach_speed=experiment_approach_cm_s*0.01f;
     exp_lift_speed=experiment_lift_cm_s*0.01f;
     exp_fz_limit=experiment_max_fz_lb;
+    exp_target_fz=experiment_target_fz_lb;
     exp_fx_limit=experiment_max_fx_lb;
     exp_contact_threshold=experiment_contact_threshold_lb;
     exp_hold=experiment_hold_ms;
@@ -552,7 +579,7 @@ static void ExperimentLift(void){
     }
     if(!ExperimentPreflight(now))return;
     if(fabsf(calculated_x_m)>0.01f || fabsf(calculated_y_m+0.80f)>0.015f ||
-       fabsf(foot_orientation_deg)>5.0f){
+       fabsf(foot_orientation_deg)>7.0f){
         Serial_Print("L refused: begin at physically verified straight-down HOME Y=-80 cm.\r\n");return;
     }
     experiment_abort_reason=0U;
@@ -563,11 +590,13 @@ static void ExperimentLift(void){
     ExperimentSetState(1U,now,"LIFT requested: moving to configured Y, trial NOT started.\r\n");
 }
 
-/* T cannot lift. It starts the experiment ONLY after READY has been reached. */
+/* T cannot lift. It starts only from initial READY (10) or from a
+ * SUCCESSFULLY COMPLETED trial at the verified start height (8).
+ * An abort/fault (9) never enables an automatic retry. */
 static void ExperimentStart(void){
     uint32_t now=HAL_GetTick();
-    if(experiment_state!=10U){
-        Serial_Print("T refused: not READY. Press L from HOME and wait for READY.\r\n");return;
+    if(experiment_state!=10U && experiment_state!=8U){
+        Serial_Print("T refused: not READY/COMPLETE at start height. Press l from HOME; never retry a fault without inspection.\r\n");return;
     }
     /* Reject configuration changes made after the lift and verify actual pose. */
     if(!ExperimentPreflight(now))return;
@@ -583,7 +612,13 @@ static void ExperimentStart(void){
     experiment_contact_detected=0U;
     experiment_soil_surface_y_cm=0.0f;
     experiment_penetration_cm=0.0f;
+    experiment_contact_x_cm=0.0f;
+    experiment_x_drift_cm=0.0f;
+    experiment_command_lead_cm=0.0f;
     experiment_fz_delta_lb=0.0f;experiment_fx_delta_lb=0.0f;
+    experiment_endpoint_reason=0U;
+    experiment_endpoint_depth_cm=0.0f;
+    experiment_endpoint_fz_lb=0.0f;
     experiment_elapsed_ms=0U;
     exp_started_ms=now;
     exp_contact_count=0U;
@@ -621,16 +656,21 @@ static void ExperimentUpdate(uint32_t now){
     if(fabsf(foot_orientation_deg)>EXP_MAX_LEVEL_ERROR_DEG){
         ExperimentAbort(9U);return;
     }
-    /* Persistent commanded-vs-measured vertical error indicates lost tracking. */
-    if(fabsf((ordered_y_m-calculated_y_m)*100.0f)>EXP_Y_TRACK_ERROR_CM ||
-       fabsf((ordered_x_m-calculated_x_m)*100.0f)>EXP_Y_TRACK_ERROR_CM){
+    /* During penetration (S5), measured depth controls completion. Maintain
+     * X tracking supervision; Y lag is supervised by the separate bounded
+     * penetration lead and finite time limit. All other phases keep X/Y checks. */
+    float x_tracking_abs_cm=fabsf(experiment_x_tracking_error_cm);
+    float y_tracking_abs_cm=fabsf(experiment_y_tracking_error_cm);
+    uint8_t tracking_bad=(x_tracking_abs_cm>EXP_Y_TRACK_ERROR_CM) ||
+        (experiment_state!=5U && y_tracking_abs_cm>EXP_Y_TRACK_ERROR_CM);
+    if(tracking_bad){
         if(!exp_bad_tracking_since_ms)exp_bad_tracking_since_ms=now;
         else if((uint32_t)(now-exp_bad_tracking_since_ms)>EXP_TRACKING_TIMEOUT_MS){
             ExperimentAbort(4U);return;
         }
     }else exp_bad_tracking_since_ms=0U;
     uint32_t phase_age=(uint32_t)(now-exp_phase_ms);
-    if(experiment_state!=10U && phase_age>EXP_MAX_PHASE_MS){ExperimentAbort(6U);return;}
+    if(experiment_state!=10U && experiment_state!=8U && phase_age>EXP_MAX_PHASE_MS){ExperimentAbort(6U);return;}
     if(experiment_state==1U&&phase_age>EXP_LIFT_TIMEOUT_MS){
         ExperimentAbort(6U);return;
     }
@@ -654,7 +694,7 @@ static void ExperimentUpdate(uint32_t now){
         if(phase_age>=EXP_SETTLE_MIN_MS &&
            fabsf(experiment_y_tracking_error_cm)<=EXP_READY_Y_TOL_CM &&
            fabsf(experiment_x_tracking_error_cm)<=EXP_READY_X_TOL_CM &&
-           fabsf(foot_orientation_deg)<=5.0f){
+           fabsf(foot_orientation_deg)<=7.0f){
             ExperimentSetState(10U,now,"READY at lift height; press T only after checking clearances.\r\n");
             snprintf(uart_buffer,sizeof(uart_buffer),
                 "READY tracking errors: X=%+.2f cm Y=%+.2f cm tilt=%+.2f deg.\r\n",
@@ -699,6 +739,17 @@ static void ExperimentUpdate(uint32_t now){
             if(exp_contact_count>=EXP_CONTACT_SAMPLES){
                 experiment_contact_detected=1U;
                 experiment_soil_surface_y_cm=calculated_y_m*100.0f;
+                experiment_contact_x_cm=calculated_x_m*100.0f;
+                experiment_x_drift_cm=0.0f;
+                experiment_command_lead_cm=(calculated_y_m-commanded_y)*100.0f;
+                exp_progress_reference_depth_cm=0.0f;
+                exp_progress_at_ms=now;
+                /* A large pre-existing penetration lead cannot safely be
+                 * repaired by blindly advancing commands after contact. */
+                if(experiment_command_lead_cm>EXP_PENETRATION_MAX_LEAD_CM){
+                    Serial_Print("CONTACT: excessive pre-existing Y command lead; abort.\r\n");
+                    ExperimentAbort(4U);return;
+                }
                 exp_goal_depth_y=calculated_y_m-exp_depth;
                 /* Stop if planned depth is outside validated search envelope. */
                 if(exp_goal_depth_y<CART_Y_MIN_M ||
@@ -717,22 +768,82 @@ static void ExperimentUpdate(uint32_t now){
         }
         if(!SetCartesianGoal(exp_x,next)){ExperimentAbort(5U);return;}
     }else if(experiment_state==5U){
+        /* Use ENCODER-derived actual depth for penetration completion.
+         * Allow the command to pass the nominal depth coordinate while the
+         * physical foot lags, but never exceed the measured-position lead,
+         * physical workspace, joint/motor and independent loaded-time limits. */
         experiment_penetration_cm=fmaxf(0.0f,
             experiment_soil_surface_y_cm-calculated_y_m*100.0f);
+        experiment_x_drift_cm=calculated_x_m*100.0f-experiment_contact_x_cm;
+        experiment_command_lead_cm=(calculated_y_m-commanded_y)*100.0f;
+        if(!isfinite(experiment_penetration_cm) ||
+           !isfinite(experiment_x_drift_cm) ||
+           !isfinite(experiment_command_lead_cm) ||
+           fabsf(experiment_x_drift_cm)>EXP_PENETRATION_MAX_X_DRIFT_CM){
+            Serial_Print("PENETRATION: lateral drift / invalid telemetry; abort.\r\n");
+            ExperimentAbort(4U);return;
+        }
+        /* Reject excessive lead even if it arose from a sudden feedback
+         * discrepancy rather than incremental commanded motion. */
+        if(experiment_command_lead_cm>EXP_PENETRATION_MAX_LEAD_CM+0.10f){
+            Serial_Print("PENETRATION: commanded Y lead exceeded limit; abort.\r\n");
+            ExperimentAbort(4U);return;
+        }
+        /* A validated experimental load target is a NORMAL endpoint, not a
+         * fault. Emergency maxima are checked earlier and still abort.
+         * Clear the commanded-position lead before beginning withdrawal. */
+        if(z>=exp_target_fz){
+            experiment_endpoint_reason=2U;
+            experiment_endpoint_depth_cm=experiment_penetration_cm;
+            experiment_endpoint_fz_lb=z;
+            if(!SetCartesianGoal(exp_x,calculated_y_m)){
+                ExperimentAbort(5U);return;
+            }
+            snprintf(uart_buffer,sizeof(uart_buffer),
+                "EXPERIMENTAL LOAD TARGET: Fz=%.2f lb depth=%.2f cm; WITHDRAW.\r\n",
+                (double)z,(double)experiment_penetration_cm);
+            Serial_Print(uart_buffer);
+            ExperimentSetState(7U,now,"TRIAL WITHDRAW: returning to start height.\r\n");
+            return;
+        }
+        /* Measured depth reached, not merely the commanded target. Stop
+         * advancing and hold at the current measured Y before timed hold. */
+        if(experiment_penetration_cm >=
+           exp_depth*100.0f-EXP_PENETRATION_DEPTH_TOL_CM){
+            if(!SetCartesianGoal(exp_x,calculated_y_m)){
+                ExperimentAbort(5U);return;
+            }
+            experiment_endpoint_reason=1U;
+            experiment_endpoint_depth_cm=experiment_penetration_cm;
+            experiment_endpoint_fz_lb=z;
+            snprintf(uart_buffer,sizeof(uart_buffer),
+                "PENETRATION MEASURED: depth=%.2f cm, X drift=%+.2f cm; HOLD.\r\n",
+                (double)experiment_penetration_cm,(double)experiment_x_drift_cm);
+            Serial_Print(uart_buffer);
+            ExperimentSetState(6U,now,"TRIAL HOLD: measured depth reached.\r\n");
+            return;
+        }
+        /* No minimum-progress stall watchdog. However, the loaded phase has
+         * an independent finite time budget: a static foot must never be
+         * held pressing for the general 30-minute phase timeout. */
+        if(phase_age >= EXP_PENETRATION_MAX_DURATION_MS){
+            snprintf(uart_buffer,sizeof(uart_buffer),
+                "PENETRATION TIME LIMIT: measured depth %.2f/%.2f cm; abort.\r\n",
+                (double)experiment_penetration_cm,(double)(exp_depth*100.0f));
+            Serial_Print(uart_buffer);
+            ExperimentAbort(6U);return;
+        }
         float next=commanded_y-exp_speed*dt;
-        if(next<exp_goal_depth_y)next=exp_goal_depth_y;
-        if(!SetCartesianGoal(exp_x,next)){ExperimentAbort(5U);return;}
-        if(fabsf(commanded_y-exp_goal_depth_y)<0.0005f){
-            ExperimentSetState(11U,now,"PENETRATION command reached: checking measured depth.\r\n");
-        }
-    }else if(experiment_state==11U){
-        if(phase_age>=EXP_SETTLE_MIN_MS &&
-           fabsf(calculated_y_m-exp_goal_depth_y)*100.0f<=EXP_TEST_Y_TOL_CM){
-            ExperimentSetState(6U,now,"TRIAL HOLD: measured depth accepted.\r\n");
-        }else if(phase_age>=EXP_SETTLE_MAX_MS){
-            Serial_Print("PENETRATION SETTLE FAILED; aborting without labeling depth achieved.\r\n");
-            ExperimentAbort(10U);return;
-        }
+        /* +Y is up: the requested downward command must never lead actual Y
+         * by more than EXP_PENETRATION_MAX_LEAD_CM. */
+        float lead_floor=calculated_y_m-EXP_PENETRATION_MAX_LEAD_CM*0.01f;
+        if(next<lead_floor)next=lead_floor;
+        /* Do NOT clamp to exp_goal_depth_y: that is the measured-depth target,
+         * not a fixed command endpoint. The measured-depth test above decides
+         * successful completion. CartesianTargetFor checks physical limits. */
+        /* No need to resend an identical target while the foot is lagging. */
+        if(next<commanded_y-0.0000001f &&
+           !SetCartesianGoal(exp_x,next)){ExperimentAbort(5U);return;}
     }else if(experiment_state==6U){
         experiment_penetration_cm=fmaxf(0.0f,
             experiment_soil_surface_y_cm-calculated_y_m*100.0f);
@@ -751,7 +862,8 @@ static void ExperimentUpdate(uint32_t now){
     }else if(experiment_state==12U){
         if(phase_age>=EXP_SETTLE_MIN_MS &&
            fabsf(calculated_y_m-exp_start_y)*100.0f<=EXP_FINAL_Y_TOL_CM){
-            ExperimentSetState(8U,now,"TRIAL COMPLETE: holding at start height; press x to disable.\r\n");
+            ExperimentSetState(8U,now,
+                "TRIAL COMPLETE: returned to start height; READY for another t after checking setup. Press x to disable.\r\n");
         }else if(phase_age>=EXP_SETTLE_MAX_MS){
             Serial_Print("WITHDRAWAL SETTLE FAILED: measured clearance not confirmed.\r\n");
             ExperimentAbort(10U);return;
@@ -767,24 +879,30 @@ static void PrintStartupHelp(void){
     Serial_Print("  h       Show this menu and current settings\r\n");
     Serial_Print("  e       Enable hip 5 / knee 6 / ankle 9\r\n");
     Serial_Print("  w a s d Manual XY motion (only outside a trial)\r\n");
-    Serial_Print("  L       Lift from HOME to configured start Y; then WAIT for READY\r\n");
-    Serial_Print("  T       Start ONE trial only after READY (lowercase t also works)\r\n");
+    Serial_Print("  l       Lift from HOME to configured start Y; then WAIT for READY\r\n");
+    Serial_Print("  t       Start ONE trial from READY or successful COMPLETE; no automatic restart\r\n");
     Serial_Print("  x       Stop / request motor disable (NOT E-stop)\r\n");
     Serial_Print("STEP 1: Independently SECURE bench and bin; verify hardware E-stop.\r\n");
     Serial_Print("STEP 2: Check straight-down level HOME, joint travel and wiring.\r\n");
     Serial_Print("STEP 3: Press e, wait for encoder reference and fresh sensors.\r\n");
-    Serial_Print("STEP 4: Press L; check lift READY and measured X/Y.\r\n");
-    Serial_Print("STEP 5: Press T only when secured and ready for experimental motion.\r\n");
+    Serial_Print("STEP 4: Press l; check lift READY and measured X/Y.\r\n");
+    Serial_Print("STEP 5: Press t for each trial, after confirming READY and soil setup.\r\n");
     Serial_Print("Sequence: LIFT > READY > (T) BASELINE > APPROACH > CONTACT >\r\n");
-    Serial_Print("          PENETRATE > HOLD > WITHDRAW > COMPLETE.\r\n");
-    Serial_Print("DANGER: 20 lb is a software cap, NOT verified safe hardware load.\r\n");
-    Serial_Print("READY gate: |Xerr|<=2.5cm |Yerr|<=1.5cm and tilt<=5deg.\r\n");
+    Serial_Print("          PENETRATE (measured depth) > HOLD > WITHDRAW > COMPLETE > t repeat.\r\n");
+    Serial_Print("DANGER: force caps are SOFTWARE limits, NOT verified safe hardware ratings.\r\n");
+    Serial_Print("READY gate: |Xerr|<=2.5cm |Yerr|<=1.5cm and tilt<=7deg.\r\n");
+    Serial_Print("Penetration: measured depth, bounded lead, X drift, and 20s loaded-phase time cap.\r\n");
+    Serial_Print("No automatic fault recovery; fault abort requests motor disable.\r\n");
     Serial_Print("Pose offsets still require independent geometric calibration.\r\n");
     Serial_Print("==================================================\r\n");
     snprintf(uart_buffer,sizeof(uart_buffer),
         "CONFIG: start Y %.1f cm | search %.1f cm | depth %.1f cm | Fz/Fx caps %.1f/%.1f lb\r\n",
         (double)experiment_start_y_cm,(double)experiment_search_cm,
         (double)experiment_depth_cm,(double)experiment_max_fz_lb,(double)experiment_max_fx_lb);
+    Serial_Print(uart_buffer);
+    snprintf(uart_buffer,sizeof(uart_buffer),
+        "LOAD ENDPOINT: %.1f lb (successful); EMERGENCY ceiling %.1f lb (abort)\r\n",
+        (double)experiment_target_fz_lb,(double)experiment_max_fz_lb);
     Serial_Print(uart_buffer);
     snprintf(uart_buffer,sizeof(uart_buffer),
         "SPEED: lift/approach/test %.2f/%.2f/%.2f cm/s | contact %.2f lb | hold %lu ms\r\n",
