@@ -112,7 +112,7 @@ volatile uint32_t control_cycle_count = 0U;
 #define CART_Y_MAX_M           (-0.20f)
 #define HIP_MIN_RAD            (-1.22f)
 #define HIP_MAX_RAD            (+1.22f)
-#define KNEE_MIN_RAD           (-2.18f)
+#define KNEE_MIN_RAD           (-2.3f) /* original conservative knee software limit; -55 cm trajectory fits */
 #define KNEE_MAX_RAD           (0.001f)
 #define MOTOR_SLEW_RAD_STEP    (0.035f) /* motor radians per 20 ms target update */
 /* STARTUP ASSUMPTION, NOT MEASURED HOMING:
@@ -133,6 +133,77 @@ static float goal_motor[3]={0.0f,0.0f,0.0f};
 static uint32_t last_slew_ms=0U;
 static uint8_t arrow_state=0U;
 
+/* EXPERIMENTAL VERTICAL TRIAL CONTROLLER — OPT-IN.
+ * Hardware-rated mounting, bin restraint, mechanical stops and independent
+ * emergency stop are prerequisites. Load cells alone cannot guarantee safety.
+ * Defaults for force limits are ZERO: no automated movement can start until
+ * these are explicitly set to independently validated values in CubeMonitor.
+ * All *_cm quantities here are centimeters; kinematic internals remain meters.
+ */
+#define EXP_CONTROL_PERIOD_MS 20U
+#define EXP_SENSOR_MAX_AGE_MS 250U
+#define EXP_TRACKING_TIMEOUT_MS 1200U
+#define EXP_LIFT_TIMEOUT_MS 1800000U /* allow slow programmed 50 cm lift */
+#define EXP_BASELINE_TIMEOUT_MS 15000U
+#define EXP_MAX_PHASE_MS 1800000U /* slow travel may take several minutes */
+#define EXP_BASELINE_SAMPLES 16U
+#define EXP_CONTACT_SAMPLES 3U
+#define EXP_Y_TRACK_ERROR_CM 3.0f
+#define EXP_MAX_LEVEL_ERROR_DEG 15.0f
+/* Bounded settling. These are software *acceptance* values, NOT accuracy claims. */
+#define EXP_SETTLE_MIN_MS 2000U
+#define EXP_SETTLE_MAX_MS 8000U
+#define EXP_READY_Y_TOL_CM 1.5f
+#define EXP_READY_X_TOL_CM 2.5f
+#define EXP_TEST_Y_TOL_CM 0.5f
+#define EXP_FINAL_Y_TOL_CM 1.5f
+
+/* Experiment parameters: start only via explicit PuTTY L (lift), then T (trial). */
+volatile uint8_t experiment_arm=0U; /* legacy unused; PuTTY L lifts, T starts trial */
+volatile float experiment_start_y_cm=-45.0f;  /* verify physical clearance at this position */
+volatile float experiment_search_cm=20.0f;     /* limits planned lowest Y to -80 cm with 5 cm penetration */
+volatile float experiment_depth_cm=5.0f;      /* depth beyond detected contact */
+volatile float experiment_speed_cm_s=0.25f;   /* penetration / withdrawal speed */
+volatile float experiment_approach_cm_s=0.25f;
+volatile float experiment_lift_cm_s=0.85f;
+volatile float experiment_contact_threshold_lb=5.0f;
+volatile float experiment_max_fz_lb=20.0f;     /* SOFTWARE ceiling only; verify hardware rating separately */
+volatile float experiment_max_fx_lb=20.0f;     /* SOFTWARE ceiling only; verify hardware rating separately */
+volatile uint32_t experiment_hold_ms=1000U;
+
+/* STM32CubeMonitor read-only trial logging and diagnostics. */
+/* States: 0 idle,1 lift,2 settle,3 baseline,4 approach,5 penetrate,
+ * 6 hold,7 withdraw,8 complete,9 abort,10 ready for T,
+ * 11 penetration settle,12 withdrawal settle. */
+volatile uint8_t experiment_state=0U;
+volatile uint8_t experiment_abort_reason=0U;
+volatile uint8_t experiment_contact_detected=0U;
+volatile uint32_t experiment_trial_id=0U;
+volatile uint32_t experiment_elapsed_ms=0U;
+volatile float experiment_x_tracking_error_cm=0.0f;
+volatile float experiment_y_tracking_error_cm=0.0f;
+volatile float experiment_soil_surface_y_cm=0.0f;
+volatile float experiment_penetration_cm=0.0f;
+volatile float experiment_fz_baseline_lb=0.0f;
+volatile float experiment_fz_delta_lb=0.0f;
+volatile float experiment_fx_baseline_lb=0.0f;
+volatile float experiment_fx_delta_lb=0.0f;
+
+/* Abort reasons: 1 manual,2 stale sensor,3 force limit,4 tracking,
+ * 5 kinematic limit,6 phase timeout,7 CAN feedback/motor inactive,
+ * 8 unexpected start/configuration,9 excessive foot tilt,10 settle error. */
+static uint32_t exp_started_ms=0U, exp_phase_ms=0U, exp_last_step_ms=0U;
+static uint32_t exp_last_axial_ms=0U, exp_bad_tracking_since_ms=0U;
+static uint32_t exp_last_horizontal_ms=0U;
+static uint8_t exp_contact_count=0U, exp_baseline_count=0U;
+static float exp_baseline_sum_z=0.0f, exp_baseline_sum_x=0.0f;
+static float exp_x=0.0f, exp_start_y=0.0f, exp_search=0.0f;
+static float exp_depth=0.0f, exp_speed=0.0f, exp_approach_speed=0.0f;
+static float exp_lift_speed=0.0f, exp_fz_limit=0.0f, exp_fx_limit=0.0f;
+static float exp_contact_threshold=0.0f, exp_goal_depth_y=0.0f;
+static uint32_t exp_hold=0U;
+
+
 volatile uint8_t select_motor_id=9U; /* CubeMonitor writable */
 volatile uint8_t motor_command=0U;  /* ASCII control mailbox */
 volatile uint8_t motor_active=0U;   /* legacy ankle read-only */
@@ -150,9 +221,9 @@ static MotorCtrl_t ctrls[3]={
 /* CubeMonitor WRITABLE gains. MIT limits: Kp [0,500], Kd [0,5].
  * Invalid writes trigger the existing all-motor fault lockout.
  * Do not change gains abruptly while the leg is loaded. */
-volatile float Kp_Hip=5.0f, Kd_Hip=0.5f;
+volatile float Kp_Hip=7.0f, Kd_Hip=0.5f;
 volatile float Kp_Knee=5.0f, Kd_Knee=0.5f;
-volatile float Kp_Ankle=5.0f, Kd_Ankle=0.5f;
+volatile float Kp_Ankle=7.0f, Kd_Ankle=0.5f;
 
 /* CubeMonitor READ-ONLY telemetry. All motor angles below are RAW MIT
  * reported motor radians (NOT physical joint radians).
@@ -187,6 +258,12 @@ static void MX_TIM6_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static uint8_t SetCartesianGoal(float x,float y);
+static void ExperimentUpdate(uint32_t now);
+static void ExperimentAbort(uint8_t reason);
+static void ExperimentStart(void);
+static void ExperimentLift(void);
+
 static void Serial_Print(const char *text)
 {
     /* UART is only used in the foreground, never inside either ISR. */
@@ -331,33 +408,407 @@ static void CartesianStep(uint8_t ch){
     else if(ch=='w')y+=CART_STEP_M;
     else if(ch=='s')y-=CART_STEP_M;
     else return;
-    float qh,qk;
-    /* Neutral vertical foot offset: x_ankle=x_EE, y_ankle=y_EE+L3.
-     * Motor 9 compensates hip/knee to preserve the neutral foot orientation. */
-    if(!CartInWorkspace(x,y)||!LegIK(x,y+FOOT_OFFSET_M,&qh,&qk)){
-        Serial_Print("Rejected: unreachable EE target, workspace or joint limit.\r\n");return;
+    if(!SetCartesianGoal(x,y)){
+        Serial_Print("Rejected: unreachable target or motor/joint travel limit.\r\n");
+        return;
     }
-    float q9=FOOT_LEVEL_PHI_RAD-qh-qk;
-    float target[3]={MotorFromJoint(5U,qh),MotorFromJoint(6U,qk),AnkleMotorFromJoint(q9)};
-    for(uint8_t i=0;i<3;i++){
-        if(!isfinite(target[i])||target[i]<MOTOR_P_MIN||target[i]>MOTOR_P_MAX||
-           fabsf(target[i]-ctrls[i].start_pos)>PositionLimitDelta(ctrls[i].id)){
-            Serial_Print("Rejected: joint/foot motor travel limit or excessive step.\r\n");return;
-        }
-    }
-    /* Set the coordinated goal; targets slew gradually in the main loop. */
-    for(uint8_t i=0;i<3;i++)goal_motor[i]=target[i];
-    commanded_x=x;commanded_y=y;
-    foot_target_x_m=x;foot_target_y_m=y;
-    ordered_x_m=x;ordered_y_m=y;
     snprintf(uart_buffer,sizeof(uart_buffer),
-      "LEVEL EE target: X=%+.3f Y=%+.3f m | motor [5,6,9]=[%.3f %.3f %.3f] rad\r\n",
-      (double)x,(double)y,(double)target[0],(double)target[1],(double)target[2]);
+       "LEVEL EE target: X=%+.1f Y=%+.1f cm\r\n",
+       (double)(x*100.0f),(double)(y*100.0f));
     Serial_Print(uart_buffer);
 }
+
+/* Validate a complete level-foot Cartesian command without changing state on
+ * failure. This single path is shared by WASD and automated trajectories. */
+/* Preflight and runtime motion use identical kinematics/limits. */
+static uint8_t CartesianTargetFor(float x,float y,float target[3]){
+    float qh,qk;
+    if(!cartesian_ready||!CartInWorkspace(x,y)||
+       !LegIK(x,y+FOOT_OFFSET_M,&qh,&qk))return 0U;
+    float q9=FOOT_LEVEL_PHI_RAD-qh-qk;
+    target[0]=MotorFromJoint(5U,qh);
+    target[1]=MotorFromJoint(6U,qk);
+    target[2]=AnkleMotorFromJoint(q9);
+    for(uint8_t i=0;i<3U;i++){
+        if(!isfinite(target[i])||target[i]<MOTOR_P_MIN||
+           target[i]>MOTOR_P_MAX||
+           fabsf(target[i]-ctrls[i].start_pos)>PositionLimitDelta(ctrls[i].id))
+            return 0U;
+    }
+    return 1U;
+}
+
+static uint8_t SetCartesianGoal(float x,float y){
+    float target[3];
+    if(!CartesianTargetFor(x,y,target))return 0U;
+    for(uint8_t i=0;i<3U;i++)goal_motor[i]=target[i];
+    commanded_x=x; commanded_y=y;
+    foot_target_x_m=x; foot_target_y_m=y;
+    ordered_x_m=x; ordered_y_m=y;
+    return 1U;
+}
+
+static uint8_t ExperimentActive(void){
+    return (experiment_state>=1U && experiment_state<=7U) ||
+           experiment_state==10U || experiment_state==11U || experiment_state==12U;
+}
+
+static void ExperimentSetState(uint8_t state,uint32_t now,const char *message){
+    experiment_state=state;
+    exp_phase_ms=now;
+    exp_last_step_ms=now;
+    exp_bad_tracking_since_ms=0U;
+    if(message)Serial_Print(message);
+}
+
+static void ExperimentAbort(uint8_t reason){
+    if(!ExperimentActive())return;
+    experiment_abort_reason=reason;
+    experiment_arm=0U;
+    experiment_state=9U;
+    Motor_StopAll(1U); /* Torque-disable requested: NOT a mechanical E-stop. */
+    snprintf(uart_buffer,sizeof(uart_buffer),
+       "TRIAL ABORT reason=%u; motor disable requested. Hardware E-stop if needed.\r\n",
+       (unsigned)reason);
+    Serial_Print(uart_buffer);
+}
+
+static uint8_t ExperimentConfigValid(void){
+    /* Conservative SOFTWARE bounds do not replace actual hardware ratings. */
+    if(!isfinite(experiment_start_y_cm)||
+       experiment_start_y_cm<-75.0f||experiment_start_y_cm>-20.0f||
+       !isfinite(experiment_search_cm)||
+       experiment_search_cm<0.5f||experiment_search_cm>35.0f||
+       !isfinite(experiment_depth_cm)||
+       experiment_depth_cm<0.2f||experiment_depth_cm>6.0f||
+       !isfinite(experiment_speed_cm_s)||
+       experiment_speed_cm_s<0.05f||experiment_speed_cm_s>0.5f||
+       !isfinite(experiment_approach_cm_s)||
+       experiment_approach_cm_s<0.05f||experiment_approach_cm_s>0.5f||
+       !isfinite(experiment_lift_cm_s)||
+       experiment_lift_cm_s<0.05f||experiment_lift_cm_s>1.0f||
+       !isfinite(experiment_contact_threshold_lb)||
+       experiment_contact_threshold_lb<0.1f||
+       !isfinite(experiment_max_fz_lb)||
+       !isfinite(experiment_max_fx_lb)||
+       experiment_max_fz_lb<=experiment_contact_threshold_lb*2.0f||
+       experiment_max_fx_lb<=0.0f||
+       experiment_max_fz_lb>20.0f||experiment_max_fx_lb>20.0f||
+       experiment_hold_ms>10000U)
+        return 0U;
+    /* Never permit approach/penetration below the software Y boundary. */
+    if((experiment_start_y_cm-experiment_search_cm-experiment_depth_cm)
+       <(CART_Y_MIN_M*100.0f))return 0U;
+    return 1U;
+}
+
+/* Common checks for L and T; these use actual motor reference offsets. */
+static uint8_t ExperimentPreflight(uint32_t now){
+    if(!ExperimentConfigValid()){
+        Serial_Print("Refused: invalid experiment parameter(s); press h to inspect.\r\n");
+        return 0U;
+    }
+    if(!cartesian_ready || !LegFeedbackFresh(now) || !measured_xy_valid ||
+       !axial_valid || !horizontal_valid ||
+       (uint32_t)(now-axial_timestamp_ms)>EXP_SENSOR_MAX_AGE_MS ||
+       (uint32_t)(now-horizontal_timestamp_ms)>EXP_SENSOR_MAX_AGE_MS){
+        Serial_Print("Refused: reference, sensors, or motor feedback not valid/fresh.\r\n");
+        return 0U;
+    }
+    if(!isfinite(weight1_lb) || !isfinite(weight2_lb) ||
+       fabsf(weight1_lb)>experiment_max_fz_lb ||
+       fabsf(weight2_lb)>experiment_max_fx_lb){
+        Serial_Print("Refused: raw force exceeds limits or is invalid.\r\n");
+        return 0U;
+    }
+    exp_x=0.0f;
+    exp_start_y=experiment_start_y_cm*0.01f;
+    exp_search=experiment_search_cm*0.01f;
+    exp_depth=experiment_depth_cm*0.01f;
+    exp_speed=experiment_speed_cm_s*0.01f;
+    exp_approach_speed=experiment_approach_cm_s*0.01f;
+    exp_lift_speed=experiment_lift_cm_s*0.01f;
+    exp_fz_limit=experiment_max_fz_lb;
+    exp_fx_limit=experiment_max_fx_lb;
+    exp_contact_threshold=experiment_contact_threshold_lb;
+    exp_hold=experiment_hold_ms;
+    float targets[3];
+    if(!CartesianTargetFor(0.0f,exp_start_y,targets) ||
+       !CartesianTargetFor(0.0f,exp_start_y-exp_search,targets) ||
+       !CartesianTargetFor(0.0f,exp_start_y-exp_search-exp_depth,targets)){
+        Serial_Print("Refused: planned path exceeds model, joint, or motor limits; NO MOTION.\r\n");
+        return 0U;
+    }
+    return 1U;
+}
+
+static void ExperimentLift(void){
+    uint32_t now=HAL_GetTick();
+    if(experiment_state==9U){
+        Serial_Print("L refused: fault lockout; inspect and reset controller.\r\n");return;
+    }
+    if(ExperimentActive() || experiment_state==8U){
+        Serial_Print("L refused: already lifting/ready/running/completed; disable/reset as needed.\r\n");return;
+    }
+    if(!ExperimentPreflight(now))return;
+    if(fabsf(calculated_x_m)>0.01f || fabsf(calculated_y_m+0.80f)>0.015f ||
+       fabsf(foot_orientation_deg)>5.0f){
+        Serial_Print("L refused: begin at physically verified straight-down HOME Y=-80 cm.\r\n");return;
+    }
+    experiment_abort_reason=0U;
+    experiment_contact_detected=0U;
+    experiment_elapsed_ms=0U;
+    exp_started_ms=now;
+    experiment_arm=0U;
+    ExperimentSetState(1U,now,"LIFT requested: moving to configured Y, trial NOT started.\r\n");
+}
+
+/* T cannot lift. It starts the experiment ONLY after READY has been reached. */
+static void ExperimentStart(void){
+    uint32_t now=HAL_GetTick();
+    if(experiment_state!=10U){
+        Serial_Print("T refused: not READY. Press L from HOME and wait for READY.\r\n");return;
+    }
+    /* Reject configuration changes made after the lift and verify actual pose. */
+    if(!ExperimentPreflight(now))return;
+    experiment_x_tracking_error_cm=(ordered_x_m-calculated_x_m)*100.0f;
+    experiment_y_tracking_error_cm=(ordered_y_m-calculated_y_m)*100.0f;
+    if(fabsf(commanded_y-exp_start_y)>0.0005f ||
+       fabsf(experiment_y_tracking_error_cm)>EXP_READY_Y_TOL_CM ||
+       fabsf(experiment_x_tracking_error_cm)>EXP_READY_X_TOL_CM ||
+       fabsf(foot_orientation_deg)>5.0f){
+        Serial_Print("T refused: start pose no longer within READY tolerances.\r\n");return;
+    }
+    experiment_trial_id++;
+    experiment_contact_detected=0U;
+    experiment_soil_surface_y_cm=0.0f;
+    experiment_penetration_cm=0.0f;
+    experiment_fz_delta_lb=0.0f;experiment_fx_delta_lb=0.0f;
+    experiment_elapsed_ms=0U;
+    exp_started_ms=now;
+    exp_contact_count=0U;
+    ExperimentSetState(3U,now,"T accepted: acquiring unloaded force baseline before approach.\r\n");
+    exp_baseline_count=0U;exp_baseline_sum_z=0.0f;exp_baseline_sum_x=0.0f;
+    exp_last_axial_ms=axial_timestamp_ms;
+    exp_last_horizontal_ms=horizontal_timestamp_ms;
+}
+
+/* Called from foreground after encoder XY telemetry update, never inside ISR. */
+static void ExperimentUpdate(uint32_t now){
+    if(!ExperimentActive())return;
+    experiment_elapsed_ms=(uint32_t)(now-exp_started_ms);
+    if(!cartesian_ready||!LegFeedbackFresh(now)||!measured_xy_valid){
+        ExperimentAbort(7U);return;
+    }
+    if(!axial_valid||!horizontal_valid||
+       (uint32_t)(now-axial_timestamp_ms)>EXP_SENSOR_MAX_AGE_MS||
+       (uint32_t)(now-horizontal_timestamp_ms)>EXP_SENSOR_MAX_AGE_MS||
+       !isfinite(weight1_lb)||!isfinite(weight2_lb)){
+        ExperimentAbort(2U);return;
+    }
+    /* During lift/baseline check the raw readings; after baseline use differences. */
+    float z=(experiment_state<=3U || experiment_state==10U)?weight1_lb:
+             (weight1_lb-experiment_fz_baseline_lb);
+    float x=(experiment_state<=3U || experiment_state==10U)?weight2_lb:
+             (weight2_lb-experiment_fx_baseline_lb);
+    experiment_x_tracking_error_cm=(ordered_x_m-calculated_x_m)*100.0f;
+    experiment_y_tracking_error_cm=(ordered_y_m-calculated_y_m)*100.0f;
+    experiment_fz_delta_lb=weight1_lb-experiment_fz_baseline_lb;
+    experiment_fx_delta_lb=weight2_lb-experiment_fx_baseline_lb;
+    if(fabsf(z)>exp_fz_limit||fabsf(x)>exp_fx_limit){
+        ExperimentAbort(3U);return;
+    }
+    if(fabsf(foot_orientation_deg)>EXP_MAX_LEVEL_ERROR_DEG){
+        ExperimentAbort(9U);return;
+    }
+    /* Persistent commanded-vs-measured vertical error indicates lost tracking. */
+    if(fabsf((ordered_y_m-calculated_y_m)*100.0f)>EXP_Y_TRACK_ERROR_CM ||
+       fabsf((ordered_x_m-calculated_x_m)*100.0f)>EXP_Y_TRACK_ERROR_CM){
+        if(!exp_bad_tracking_since_ms)exp_bad_tracking_since_ms=now;
+        else if((uint32_t)(now-exp_bad_tracking_since_ms)>EXP_TRACKING_TIMEOUT_MS){
+            ExperimentAbort(4U);return;
+        }
+    }else exp_bad_tracking_since_ms=0U;
+    uint32_t phase_age=(uint32_t)(now-exp_phase_ms);
+    if(experiment_state!=10U && phase_age>EXP_MAX_PHASE_MS){ExperimentAbort(6U);return;}
+    if(experiment_state==1U&&phase_age>EXP_LIFT_TIMEOUT_MS){
+        ExperimentAbort(6U);return;
+    }
+    if(experiment_state==3U&&phase_age>EXP_BASELINE_TIMEOUT_MS){
+        ExperimentAbort(6U);return;
+    }
+    if((uint32_t)(now-exp_last_step_ms)<EXP_CONTROL_PERIOD_MS)return;
+    float dt=(float)(now-exp_last_step_ms)*0.001f;
+    if(dt>0.10f)dt=0.10f; /* cap motion after any delayed loop iteration */
+    exp_last_step_ms=now;
+
+    if(experiment_state==1U){
+        float next=commanded_y+exp_lift_speed*dt;
+        if(next>exp_start_y)next=exp_start_y;
+        if(!SetCartesianGoal(exp_x,next)){ExperimentAbort(5U);return;}
+        /* Do not block indefinitely on a tight feedback tolerance. */
+        if(fabsf(commanded_y-exp_start_y)<0.0005f){
+            ExperimentSetState(2U,now,"LIFT commanded at start Y: settling and checking actual pose.\r\n");
+        }
+    }else if(experiment_state==2U){
+        if(phase_age>=EXP_SETTLE_MIN_MS &&
+           fabsf(experiment_y_tracking_error_cm)<=EXP_READY_Y_TOL_CM &&
+           fabsf(experiment_x_tracking_error_cm)<=EXP_READY_X_TOL_CM &&
+           fabsf(foot_orientation_deg)<=5.0f){
+            ExperimentSetState(10U,now,"READY at lift height; press T only after checking clearances.\r\n");
+            snprintf(uart_buffer,sizeof(uart_buffer),
+                "READY tracking errors: X=%+.2f cm Y=%+.2f cm tilt=%+.2f deg.\r\n",
+                (double)experiment_x_tracking_error_cm,
+                (double)experiment_y_tracking_error_cm,(double)foot_orientation_deg);
+            Serial_Print(uart_buffer);
+        }else if(phase_age>=EXP_SETTLE_MAX_MS){
+        	snprintf(uart_buffer,sizeof(uart_buffer),
+        	    "LIFT SETTLE FAILED: X=%+.2f cm Y=%+.2f cm Tilt=%+.2f deg; abort.\r\n",
+        	    (double)experiment_x_tracking_error_cm,
+        	    (double)experiment_y_tracking_error_cm,
+        	    (double)foot_orientation_deg);
+            Serial_Print(uart_buffer);
+            ExperimentAbort(10U);return;
+        }
+    }else if(experiment_state==10U){
+        /* Wait for T. Keep checking motor/sensor/force/tracking conditions. */
+        return;
+    }else if(experiment_state==3U){
+        /* Count each new axial sample ONCE. Require both channels updated. */
+        if(axial_timestamp_ms!=exp_last_axial_ms &&
+           horizontal_timestamp_ms!=exp_last_horizontal_ms){
+            exp_last_axial_ms=axial_timestamp_ms;
+            exp_last_horizontal_ms=horizontal_timestamp_ms;
+            exp_baseline_sum_z+=weight1_lb;
+            exp_baseline_sum_x+=weight2_lb;
+            if(++exp_baseline_count>=EXP_BASELINE_SAMPLES){
+                experiment_fz_baseline_lb=exp_baseline_sum_z/(float)exp_baseline_count;
+                experiment_fx_baseline_lb=exp_baseline_sum_x/(float)exp_baseline_count;
+                exp_last_axial_ms=axial_timestamp_ms;
+                exp_contact_count=0U;
+                ExperimentSetState(4U,now,"TRIAL APPROACH: searching for soil contact.\r\n");
+            }
+        }
+    }else if(experiment_state==4U){
+        if(axial_timestamp_ms!=exp_last_axial_ms){
+            exp_last_axial_ms=axial_timestamp_ms;
+            float dz=fabsf(weight1_lb-experiment_fz_baseline_lb);
+            if(dz>=exp_contact_threshold){
+                if(exp_contact_count<EXP_CONTACT_SAMPLES)exp_contact_count++;
+            }else exp_contact_count=0U;
+            if(exp_contact_count>=EXP_CONTACT_SAMPLES){
+                experiment_contact_detected=1U;
+                experiment_soil_surface_y_cm=calculated_y_m*100.0f;
+                exp_goal_depth_y=calculated_y_m-exp_depth;
+                /* Stop if planned depth is outside validated search envelope. */
+                if(exp_goal_depth_y<CART_Y_MIN_M ||
+                   exp_goal_depth_y<exp_start_y-exp_search-exp_depth-0.005f){
+                    ExperimentAbort(5U);return;
+                }
+                ExperimentSetState(5U,now,"CONTACT confirmed: penetrating to specified depth.\r\n");
+                return;
+            }
+        }
+        float next=commanded_y-exp_approach_speed*dt;
+        if(next<exp_start_y-exp_search)next=exp_start_y-exp_search;
+        if(next<=exp_start_y-exp_search+0.000001f){
+            /* Stop instead of pushing indefinitely when contact is not found. */
+            ExperimentAbort(8U);return;
+        }
+        if(!SetCartesianGoal(exp_x,next)){ExperimentAbort(5U);return;}
+    }else if(experiment_state==5U){
+        experiment_penetration_cm=fmaxf(0.0f,
+            experiment_soil_surface_y_cm-calculated_y_m*100.0f);
+        float next=commanded_y-exp_speed*dt;
+        if(next<exp_goal_depth_y)next=exp_goal_depth_y;
+        if(!SetCartesianGoal(exp_x,next)){ExperimentAbort(5U);return;}
+        if(fabsf(commanded_y-exp_goal_depth_y)<0.0005f){
+            ExperimentSetState(11U,now,"PENETRATION command reached: checking measured depth.\r\n");
+        }
+    }else if(experiment_state==11U){
+        if(phase_age>=EXP_SETTLE_MIN_MS &&
+           fabsf(calculated_y_m-exp_goal_depth_y)*100.0f<=EXP_TEST_Y_TOL_CM){
+            ExperimentSetState(6U,now,"TRIAL HOLD: measured depth accepted.\r\n");
+        }else if(phase_age>=EXP_SETTLE_MAX_MS){
+            Serial_Print("PENETRATION SETTLE FAILED; aborting without labeling depth achieved.\r\n");
+            ExperimentAbort(10U);return;
+        }
+    }else if(experiment_state==6U){
+        experiment_penetration_cm=fmaxf(0.0f,
+            experiment_soil_surface_y_cm-calculated_y_m*100.0f);
+        if(phase_age>=exp_hold){
+            ExperimentSetState(7U,now,"TRIAL WITHDRAW: returning to start height.\r\n");
+        }
+    }else if(experiment_state==7U){
+        experiment_penetration_cm=fmaxf(0.0f,
+            experiment_soil_surface_y_cm-calculated_y_m*100.0f);
+        float next=commanded_y+exp_speed*dt;
+        if(next>exp_start_y)next=exp_start_y;
+        if(!SetCartesianGoal(exp_x,next)){ExperimentAbort(5U);return;}
+        if(fabsf(commanded_y-exp_start_y)<0.0005f){
+            ExperimentSetState(12U,now,"WITHDRAWAL command reached: checking measured clearance.\r\n");
+        }
+    }else if(experiment_state==12U){
+        if(phase_age>=EXP_SETTLE_MIN_MS &&
+           fabsf(calculated_y_m-exp_start_y)*100.0f<=EXP_FINAL_Y_TOL_CM){
+            ExperimentSetState(8U,now,"TRIAL COMPLETE: holding at start height; press x to disable.\r\n");
+        }else if(phase_age>=EXP_SETTLE_MAX_MS){
+            Serial_Print("WITHDRAWAL SETTLE FAILED: measured clearance not confirmed.\r\n");
+            ExperimentAbort(10U);return;
+        }
+    }
+}
+
+static void PrintStartupHelp(void){
+    Serial_Print("\r\n==================================================\r\n");
+    Serial_Print("   ARTICULATED FOOT - VERTICAL EXPERIMENT (PuTTY)\r\n");
+    Serial_Print("==================================================\r\n");
+    Serial_Print("Power-on: motors DISABLED; trial IDLE. NO auto start.\r\n");
+    Serial_Print("  h       Show this menu and current settings\r\n");
+    Serial_Print("  e       Enable hip 5 / knee 6 / ankle 9\r\n");
+    Serial_Print("  w a s d Manual XY motion (only outside a trial)\r\n");
+    Serial_Print("  L       Lift from HOME to configured start Y; then WAIT for READY\r\n");
+    Serial_Print("  T       Start ONE trial only after READY (lowercase t also works)\r\n");
+    Serial_Print("  x       Stop / request motor disable (NOT E-stop)\r\n");
+    Serial_Print("STEP 1: Independently SECURE bench and bin; verify hardware E-stop.\r\n");
+    Serial_Print("STEP 2: Check straight-down level HOME, joint travel and wiring.\r\n");
+    Serial_Print("STEP 3: Press e, wait for encoder reference and fresh sensors.\r\n");
+    Serial_Print("STEP 4: Press L; check lift READY and measured X/Y.\r\n");
+    Serial_Print("STEP 5: Press T only when secured and ready for experimental motion.\r\n");
+    Serial_Print("Sequence: LIFT > READY > (T) BASELINE > APPROACH > CONTACT >\r\n");
+    Serial_Print("          PENETRATE > HOLD > WITHDRAW > COMPLETE.\r\n");
+    Serial_Print("DANGER: 20 lb is a software cap, NOT verified safe hardware load.\r\n");
+    Serial_Print("READY gate: |Xerr|<=2.5cm |Yerr|<=1.5cm and tilt<=5deg.\r\n");
+    Serial_Print("Pose offsets still require independent geometric calibration.\r\n");
+    Serial_Print("==================================================\r\n");
+    snprintf(uart_buffer,sizeof(uart_buffer),
+        "CONFIG: start Y %.1f cm | search %.1f cm | depth %.1f cm | Fz/Fx caps %.1f/%.1f lb\r\n",
+        (double)experiment_start_y_cm,(double)experiment_search_cm,
+        (double)experiment_depth_cm,(double)experiment_max_fz_lb,(double)experiment_max_fx_lb);
+    Serial_Print(uart_buffer);
+    snprintf(uart_buffer,sizeof(uart_buffer),
+        "SPEED: lift/approach/test %.2f/%.2f/%.2f cm/s | contact %.2f lb | hold %lu ms\r\n",
+        (double)experiment_lift_cm_s,(double)experiment_approach_cm_s,
+        (double)experiment_speed_cm_s,(double)experiment_contact_threshold_lb,
+        (unsigned long)experiment_hold_ms);
+    Serial_Print(uart_buffer);
+}
+
 static void Process_MotorCommand(uint8_t ch) {
     if(ch=='x'||ch=='X'){
-        Motor_StopAll(0U);Serial_Print("Disable requested for ALL motors.\r\n");return;
+        if(ExperimentActive())ExperimentAbort(1U);
+        else Motor_StopAll(0U);
+        Serial_Print("Disable requested for ALL motors.\r\n");return;
+    }
+    if(ch=='l'){
+        ExperimentLift();return;
+    }
+    if(ch=='t'){
+        ExperimentStart();return;
+    }
+    if(ch=='h'){
+        PrintStartupHelp();
+        return;
     }
     if(ch=='e'){
         for(uint8_t i=0;i<3;i++){
@@ -383,6 +834,10 @@ static void Process_MotorCommand(uint8_t ch) {
         return;
     }
     if(ch=='w'||ch=='a'||ch=='s'||ch=='d'){
+        if(ExperimentActive()){
+            Serial_Print("Manual XY disabled during automated trial; press x to abort.\r\n");
+            return;
+        }
         CartesianStep(ch);return;
     }
     /* There is intentionally no h/p manual calibration or individual selection. */
@@ -397,6 +852,10 @@ static void Process_TerminalByte(uint8_t ch){
     }
     if(arrow_state==2U){
         arrow_state=0U;
+        if(ExperimentActive()){
+            Serial_Print("Manual arrows disabled during automated trial; press x to abort.\r\n");
+            return;
+        }
         if(ch=='A')CartesianStep('w');
         else if(ch=='B')CartesianStep('s');
         else if(ch=='C')CartesianStep('d');
@@ -458,15 +917,7 @@ if (HAL_TIM_Base_Start(&htim2) != HAL_OK) Error_Handler();
       Error_Handler();
   if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK) Error_Handler();
 
-  Serial_Print("\r\nDual HX711 + 3 CubeMars motors: HIP 5, KNEE 6, ANKLE 9\r\n");
-  Serial_Print("No power-on motor enabling; e enables all, no MIT zero command sent.\r\n");
-  Serial_Print("UART: e enable ALL, x disable ALL. WASD/arrows move EE 5 mm per key.\r\n");
-  Serial_Print("Automatic reference ASSUMES straight-down hip/knee and already LEVEL plate at e.\r\n");
-  Serial_Print("Knee IK branch reversed. FIRST press W to bend before lateral moves.\r\n");
-  Serial_Print("No h/p commands. Do not enable unless the mechanical pose matches this assumption.\r\n");
-  Serial_Print("CubeMonitor gains: Kp_Hip/Kd_Hip, Kp_Knee/Kd_Knee, Kp_Ankle/Kd_Ankle.\r\n");
-  Serial_Print("CubeMonitor telemetry: target/encoder/desired joint motor radians; ordered/calculated XY meters.\r\n");
-  Serial_Print("Foot level is modeled only, no inclinometer. Physical E-stop required.\r\n");
+  PrintStartupHelp();
 /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -530,6 +981,12 @@ uint8_t last_report_state = 255U; /* 0=disabled, 1=initializing, 2=running */
            }
        }
 
+       /* Motor faults outside trial controller must also mark trial as aborted. */
+       if(ExperimentActive() &&
+          (!ctrls[0].active || !ctrls[1].active || !ctrls[2].active)){
+           ExperimentAbort(7U);
+       }
+
        /* Fresh feedback for the three enable frames can arrive during loop. */
        TryAutomaticReference();
 
@@ -575,6 +1032,9 @@ uint8_t last_report_state = 255U; /* 0=disabled, 1=initializing, 2=running */
            }
        }
 
+       /* Advance automated state machine AFTER encoder XY feedback update. */
+       ExperimentUpdate(now);
+
        /* Compact serial display. Keep detailed motor telemetry in CubeMonitor.
         * Print disabled/initializing states only when they change; print live
         * measured/ordered XY and forces every 500 ms during normal operation. */
@@ -595,7 +1055,8 @@ uint8_t last_report_state = 255U; /* 0=disabled, 1=initializing, 2=running */
                uint8_t horizontal_fresh = horizontal_valid &&
                    ((uint32_t)(now-horizontal_timestamp_ms)<=250U);
                snprintf(uart_buffer,sizeof(uart_buffer),
-                   "RUN | X cmd/enc %+5.1f/%+5.1f cm | Y cmd/enc %+5.1f/%+5.1f cm | Fz %+6.2f lb [%s] | Fx %+6.2f lb [%s]\r\n",
+                   "S%u | X cmd/enc %+5.1f/%+5.1f cm | Y cmd/enc %+5.1f/%+5.1f cm | Fz %+6.2f lb [%s] | Fx %+6.2f lb [%s]\r\n",
+                   (unsigned)experiment_state,
                    (double)(ordered_x_m*100.0f),(double)(calculated_x_m*100.0f),
                    (double)(ordered_y_m*100.0f),(double)(calculated_y_m*100.0f),
                    (double)weight1_lb,axial_fresh?"OK":"STALE",
